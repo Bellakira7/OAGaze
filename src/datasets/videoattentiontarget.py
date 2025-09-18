@@ -129,6 +129,7 @@ class VideoAttentionTargetDataset(Dataset):
 
 		column_names = ["path", "bbox_x_min", "bbox_y_min", "bbox_x_max", "bbox_y_max", "gaze_x", "gaze_y"]
 		li = []
+
 		for file in annotation_files:
 			show, clip, fname = file.split("/")[-3:]
 			df = pd.read_csv(file, names=column_names, sep=",")
@@ -185,7 +186,8 @@ class VideoAttentionTargetDataset(Dataset):
 		
 		## For context people (ie. detected w/ Yolo)
 		context_head_bboxes = torch.zeros((0, 4))
-		if (self.num_people == -1) or (self.num_people > 1):            
+		if (self.num_people == -1) or (self.num_people > 1):     
+			show = show.replace(" ", "_")
 			det_file = f"{show}/{clip}/{basename}-head-detections.npy"
 			detections = np.load(os.path.join(self.root_heads, det_file))
 
