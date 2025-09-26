@@ -66,7 +66,7 @@ class SharinganModule(pl.LightningModule):
 
         self.cfg = cfg
         self.dataset = cfg.experiment.dataset
-        if self.dataset == "gazefollow":
+        if self.dataset == "gazefollow" or self.dataset == 'gooreal':
             self.num_train_samples = cfg.data.gf.num_train_samples
         elif self.dataset == "videoattentiontarget":
             self.num_train_samples = math.ceil(cfg.data.vat.num_train_samples / cfg.data.stride)
@@ -89,8 +89,8 @@ class SharinganModule(pl.LightningModule):
                 "val_auc": AUC(),
                 "val_ap": tm.AveragePrecision(task="binary"),
                 "test_ap": tm.AveragePrecision(task="binary"),
-                "test_auc": GFTestAUC() if self.dataset == "gazefollow" else AUC(),
-                "test_dist": GFTestDistance() if self.dataset == "gazefollow" else Distance()
+                "test_auc": GFTestAUC() if self.dataset == "gazefollow" or self.dataset == 'gooreal' else AUC(),
+                "test_dist": GFTestDistance() if self.dataset == "gazefollow" or self.dataset == 'gooreal' else Distance()
             }
         )
 
@@ -220,7 +220,7 @@ class SharinganModule(pl.LightningModule):
         return self.model(batch)
 
     def configure_optimizers(self):
-        if self.dataset == "gazefollow":  # train all params
+        if self.dataset == "gazefollow" or self.dataset == 'gooreal':  # train all params
             # Optimizer
             optimizer = optim.AdamW(self.parameters(), 
                                     lr=self.cfg.optimizer.lr.base, 
@@ -269,7 +269,7 @@ class SharinganModule(pl.LightningModule):
     def on_fit_start(self):
         # Define metrics
         if self.cfg.wandb.log:
-            if self.dataset == "gazefollow":
+            if self.dataset == "gazefollow" or self.dataset == 'gooreal':
                 wandb.define_metric("metric/test/dist_to_avg", summary="min")
                 wandb.define_metric("metric/test/avg_dist", summary="min")
                 wandb.define_metric("metric/test/min_dist", summary="min")
@@ -365,13 +365,14 @@ class SharinganModule(pl.LightningModule):
 
         # Forward pass (heatmap)
         gaze_vec_pred, gaze_heatmap_pred, inout_pred = self(batch)  # (b, n, 2), (b, n, h, w), (b, n, 1)
+        import pdb;pdb.set_trace()
         # Retrieve the target annotated person (last person)
         gaze_vec_pred = gaze_vec_pred[:, -1, :]  # (b, n, 2) >> (b, 2)
         inout_pred = inout_pred[:, -1, :].squeeze(1)  # (b, n, 1) >> (b, 1) >> (b,)
         gaze_heatmap_pred = gaze_heatmap_pred[:, -1, ...]  # (b, n, 64, 64) >> (b, 64, 64)
         gaze_pt_pred = spatial_argmax2d(gaze_heatmap_pred, normalize=True)  # (b, 2)
 
-        if self.dataset == "gazefollow":
+        if self.dataset == "gazefollow" or self.dataset=='gooreal':
             # Update metrics
             self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_pt"])
             test_dist_to_avg, test_avg_dist, test_min_dist = self.metrics["test_dist"](gaze_pt_pred, batch["gaze_pt"])
@@ -414,7 +415,7 @@ class SharinganModule(pl.LightningModule):
         for output in outputs:
             batch_size = len(output["gp_pred"])
             for k in range(batch_size):
-                if dataset == "gazefollow":
+                if dataset == "gazefollow" or self.dataset == 'gooreal':
                     gp_gt = output["gp_gt"][k].cpu().numpy()
                     mask = gp_gt[:, 0] != -1.0
                     gp_gt_x, gp_gt_y = gp_gt[mask, 0], gp_gt[mask, 1]

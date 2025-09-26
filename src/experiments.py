@@ -21,6 +21,7 @@ from termcolor import colored
 from src.datasets.childplay import ChildPlayDataModule
 from src.datasets.gazefollow import GazeFollowDataModule
 from src.datasets.videoattentiontarget import VideoAttentionTargetDataModule
+from src.datasets.cocogaze import COCOGazeDataModule
 from src.modeling.sharingan import SharinganModule
 from src.tracking import init_logger
 
@@ -87,6 +88,20 @@ class Experiment(BaseExperiment):
                 num_people=self.cfg.data.num_people,
                 return_head_mask=self.cfg.data.return_head_mask,
             )
+        elif self.cfg.experiment.dataset == 'gooreal':
+            data = COCOGazeDataModule(
+                root=self.cfg.data.gooreal.root,
+                batch_size={
+                    "train": self.cfg.train.batch_size,
+                    "val": self.cfg.val.batch_size,
+                    "test": self.cfg.test.batch_size,
+                },
+                image_size=self.cfg.data.image_size,
+                heatmap_size=self.cfg.data.heatmap_size,
+                heatmap_sigma=self.cfg.data.heatmap_sigma,
+                num_people=self.cfg.data.num_people,
+                return_head_mask=self.cfg.data.return_head_mask,
+            )            
         elif self.cfg.experiment.dataset == "videoattentiontarget":
             data = VideoAttentionTargetDataModule(
                 root=self.cfg.data.vat.root,
@@ -121,7 +136,7 @@ class Experiment(BaseExperiment):
             )
         else:
             raise ValueError(
-                f"Expected dataset to be one of [gazefollow, videoattentiontarget, childplay]. Got {self.cfg.experiment.dataset}."
+                f"Expected dataset to be one of [gazefollow, videoattentiontarget, childplay, gooreal]. Got {self.cfg.experiment.dataset}."
             )
         print(
             colored(
