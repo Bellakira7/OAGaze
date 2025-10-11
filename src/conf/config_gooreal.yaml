@@ -24,7 +24,7 @@ data:
     return_head_mask: False
     image_size: 224
     heatmap_size: 64
-    heatmap_sigma: 3
+    heatmap_sigma: 6
     stride: 1 # temporal stride for video datasets
     gf:
         root: /home/kong/dataset/gazefollow
@@ -40,8 +40,8 @@ data:
         root_heads: </path/to>/ChildPlay-head/images
         num_train_samples: 192220
     gooreal:
-        root: /home/kong/dataset/gooreal/data1/gcx002/Datasets/gooreal/gooreal
-        num_train_samples: 3609
+        root: /home/kong/dataset/goosync/data1/gcx002/Datasets/goosynth/synth_to_gaze-dino/goosynth
+        num_train_samples: 172800 #3609
 
 # ------------------------------------------------------------------------------------------------------------------- #
 
@@ -74,6 +74,7 @@ loss:
     weight_heatmap: 1000
     weight_angular: 3
     weight_bce: 0
+    weight_gb: 10
 
 # ------------------------------------------------------------------------------------------------------------------- #
 
@@ -99,7 +100,7 @@ train:
     seed: 5
     matmul_precision: highest # highest (default), high, medium
     precision: 32 # 64 (double), 32 (full), 16 (16bit mixed), bf16-mixed (bfloat16 mixed). Defaults to 32.
-    epochs: 1 #50
+    epochs: 30 #50
     batch_size: 48
     accumulate_grad_batches: 1 # 1 (default, no accumulation)
     device: cuda

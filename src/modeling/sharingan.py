@@ -32,9 +32,12 @@ from transformers import get_cosine_schedule_with_warmup
 
 import wandb
 from src.losses import compute_sharingan_loss
-from src.metrics import AUC, Distance, GFTestAUC, GFTestDistance
+from src.metrics import AUC, Distance, GFTestAUC, GFTestDistance, GOOAUC
 from src.utils.common import build_2d_sincos_posemb, pair, spatial_argmax2d
 
+from pathlib import Path
+import matplotlib.pyplot as plt
+# from DINO.models.dino.deformable_transformer import build_deformable_transformer
 TERM_COLOR = "cyan"
 
 
@@ -63,6 +66,7 @@ class SharinganModule(pl.LightningModule):
             decoder_hidden_dims=cfg.model.sharingan.decoder_hidden_dims,
             decoder_use_bn=cfg.model.sharingan.decoder_use_bn,
         )
+        # self.transformer = build_deformable_transformer(cfg.dino)
 
         self.cfg = cfg
         self.dataset = cfg.experiment.dataset
@@ -89,8 +93,8 @@ class SharinganModule(pl.LightningModule):
                 "val_auc": AUC(),
                 "val_ap": tm.AveragePrecision(task="binary"),
                 "test_ap": tm.AveragePrecision(task="binary"),
-                "test_auc": GFTestAUC() if self.dataset == "gazefollow" or self.dataset == 'gooreal' else AUC(),
-                "test_dist": GFTestDistance() if self.dataset == "gazefollow" or self.dataset == 'gooreal' else Distance()
+                "test_auc": GFTestAUC() if self.dataset == "gazefollow" else GOOAUC(),
+                "test_dist": GFTestDistance() if self.dataset == "gazefollow"else Distance()
             }
         )
 
@@ -98,7 +102,8 @@ class SharinganModule(pl.LightningModule):
         self.compute_loss = partial(compute_sharingan_loss, 
                                     w_hm=cfg.loss.weight_heatmap, 
                                     w_ang=cfg.loss.weight_angular, 
-                                    w_bce=cfg.loss.weight_bce)
+                                    w_bce=cfg.loss.weight_bce,
+                                    w_gb=cfg.loss.weight_gb)
 
         # Initialize Weights
         self._init_weights()
@@ -317,11 +322,12 @@ class SharinganModule(pl.LightningModule):
 
         # Compute loss
         loss, logs = self.compute_loss(batch["gaze_vec"], batch["gaze_heatmap"], batch["inout"], 
-                                       gaze_vec_pred, gaze_heatmap_pred, inout_pred)
+                                       gaze_vec_pred, gaze_heatmap_pred, inout_pred, batch["gaze_bbox"])
 
         # Logging losses
         self.log("loss/train/heatmap", logs["heatmap_loss"], batch_size=ni, prog_bar=False, on_step=True, on_epoch=True)
         self.log("loss/train/angular", logs["angular_loss"], batch_size=ni, prog_bar=False, on_step=True, on_epoch=True)
+        self.log("loss/train/gb", logs["gazebox_loss"], batch_size=ni, prog_bar=False, on_step=True, on_epoch=True)
         self.log("loss/train/bce", logs["bce_loss"], batch_size=n, prog_bar=False, on_step=True, on_epoch=True)
         self.log("loss/train", logs["total_loss"], batch_size=n, prog_bar=True, on_step=True, on_epoch=True)
 
@@ -341,7 +347,7 @@ class SharinganModule(pl.LightningModule):
 
         # Compute loss
         loss, logs = self.compute_loss(batch["gaze_vec"], batch["gaze_heatmap"], batch["inout"], 
-                                       gaze_vec_pred, gaze_heatmap_pred, inout_pred)
+                                       gaze_vec_pred, gaze_heatmap_pred, inout_pred, batch["gaze_bbox"])
 
         # Update metrics
         self.metrics["val_auc"].update(gaze_heatmap_pred, batch["gaze_heatmap"], batch["inout"])
@@ -351,6 +357,7 @@ class SharinganModule(pl.LightningModule):
         # Logging losses
         self.log("loss/val/heatmap", logs["heatmap_loss"], batch_size=ni, prog_bar=False, on_step=False, on_epoch=True)
         self.log("loss/val/angular", logs["angular_loss"], batch_size=ni, prog_bar=False, on_step=False, on_epoch=True)
+        self.log("loss/train/gb", logs["gazebox_loss"], batch_size=ni, prog_bar=False, on_step=False, on_epoch=True)
         self.log("loss/val/bce", logs["bce_loss"], batch_size=n, prog_bar=False, on_step=False, on_epoch=True)
         self.log("loss/val", logs["total_loss"], batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
 
@@ -358,21 +365,20 @@ class SharinganModule(pl.LightningModule):
         self.log("metric/val/auc", self.metrics["val_auc"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
         self.log("metric/val/dist", self.metrics["val_dist"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
         self.log("metric/val/ap", self.metrics["val_ap"], batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
-
+ 
     def test_step(self, batch, batch_idx):
         n = len(batch["image"])
         ni = int(batch["inout"].sum().item())
 
         # Forward pass (heatmap)
         gaze_vec_pred, gaze_heatmap_pred, inout_pred = self(batch)  # (b, n, 2), (b, n, h, w), (b, n, 1)
-        import pdb;pdb.set_trace()
         # Retrieve the target annotated person (last person)
         gaze_vec_pred = gaze_vec_pred[:, -1, :]  # (b, n, 2) >> (b, 2)
         inout_pred = inout_pred[:, -1, :].squeeze(1)  # (b, n, 1) >> (b, 1) >> (b,)
         gaze_heatmap_pred = gaze_heatmap_pred[:, -1, ...]  # (b, n, 64, 64) >> (b, 64, 64)
         gaze_pt_pred = spatial_argmax2d(gaze_heatmap_pred, normalize=True)  # (b, 2)
 
-        if self.dataset == "gazefollow" or self.dataset=='gooreal':
+        if self.dataset == "gazefollow":
             # Update metrics
             self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_pt"])
             test_dist_to_avg, test_avg_dist, test_min_dist = self.metrics["test_dist"](gaze_pt_pred, batch["gaze_pt"])
@@ -384,7 +390,8 @@ class SharinganModule(pl.LightningModule):
             self.log("metric/test/min_dist", test_min_dist, batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
         else:
             # Update metrics
-            self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_heatmap"], batch["inout"])
+            # self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_heatmap"], batch["inout"])
+            self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_pt"], batch["inout"])
             self.metrics["test_dist"].update(gaze_pt_pred, batch["gaze_pt"], batch["inout"])
             self.metrics["test_ap"].update(inout_pred.sigmoid(), batch["inout"].long())
 
@@ -404,6 +411,69 @@ class SharinganModule(pl.LightningModule):
         }
         self.test_step_outputs.append(step_output)
 
+        # vis
+        # ==== Save visualizations with matplotlib ====
+        K, M = 20, 2  # 每 20 个 batch 保存 2 张
+        if (batch_idx % K == 0) and (getattr(self, "global_rank", 0) == 0):
+            with torch.no_grad():
+                imgs = batch["image"]            # [B,3,H,W]
+                pred_hm = gaze_heatmap_pred      # [B, hH, hW]
+                gp_pred = gaze_pt_pred           # [B,2] 归一化
+                gp_gt   = batch["gaze_pt"]       # [B,2] 归一化
+
+                # GT 热图：优先用 batch 自带，否则由点生成，与 pred_hm 同尺寸
+                if "gaze_heatmap" in batch:
+                    gt_hm = batch["gaze_heatmap"]
+                else:
+                    hH, hW = pred_hm.shape[-2:]
+                    sigma = getattr(self, "viz_sigma", 7.0)
+                    gt_hm = torch.stack([self._make_gt_heatmap_from_point(gp_gt[i], hH, hW, sigma) for i in range(len(imgs))], dim=0)
+
+                # 选择要保存的样本（优先 in-image）
+                sel = torch.arange(len(imgs))
+                if "inout" in batch:
+                    mask_in = batch["inout"].squeeze(-1) if batch["inout"].dim()==2 else batch["inout"]
+                    idx_in = torch.nonzero(mask_in > 0, as_tuple=False).flatten()
+                    if len(idx_in) > 0:
+                        sel = idx_in
+                sel = sel[:M].tolist()
+
+                # 保存路径
+                base = Path(getattr(self, "viz_dir", "viz/test"))
+                epoch_str = f"ep{int(getattr(self, 'current_epoch', 0)):03d}"
+                for i in sel:
+                    # 构造文件名（包含 batch、样本序号、可选 id/path 名）
+                    pid = ""
+                    try:
+                        if "id" in batch and isinstance(batch["id"], (list, tuple)):
+                            pid = f"_id{batch['id'][i]}"
+                        elif "path" in batch and isinstance(batch["path"], (list, tuple)):
+                            from pathlib import Path as _P
+                            pid = f"_{_P(batch['path'][i]).stem}"
+                    except Exception:
+                        pass
+                    save_path = base / epoch_str / f"b{batch_idx:05d}_i{i}{pid}.png"
+
+                    # if self.dataset == "gazefollow":
+                    #     # 你这条分支 test_dist 返回了三个数：dist_to_avg, avg_dist, min_dist
+                    #     metrics_text = self._metrics_text_from_running_states(
+                    #         dataset="gazefollow",
+                    #         batch_dist_vals=(test_dist_to_avg, test_avg_dist, test_min_dist)
+                    #     )
+                    # else:
+                    #     metrics_text = self._metrics_text_from_running_states(dataset=self.dataset)
+
+                    fig = self._viz_figure(
+                        img_3chw=imgs[i],
+                        pred_hm=pred_hm[i],
+                        gt_hm=gt_hm[i],
+                        gp_pred_xy01=gp_pred[i],
+                        gp_gt_xy01=gp_gt[i],
+                        title_left="Pred Heatmap",
+                        title_right="GT Heatmap"
+                    )
+                    self._save_fig(fig, save_path)
+
     def on_test_epoch_end(self):
         # Save test predictions
         self._save_predictions(self.test_step_outputs, self.dataset)
@@ -415,7 +485,7 @@ class SharinganModule(pl.LightningModule):
         for output in outputs:
             batch_size = len(output["gp_pred"])
             for k in range(batch_size):
-                if dataset == "gazefollow" or self.dataset == 'gooreal':
+                if dataset == "gazefollow":
                     gp_gt = output["gp_gt"][k].cpu().numpy()
                     mask = gp_gt[:, 0] != -1.0
                     gp_gt_x, gp_gt_y = gp_gt[mask, 0], gp_gt[mask, 1]
@@ -445,6 +515,86 @@ class SharinganModule(pl.LightningModule):
 
         df_pred.to_csv(f"./test-predictions-{dataset}.csv", index=False)
 
+    def _denorm_image(self, img: torch.Tensor):
+        # img: [3,H,W] 标准化还原到[0,1]
+        mean = getattr(self, "img_mean", (0.485, 0.456, 0.406))
+        std  = getattr(self, "img_std",  (0.229, 0.224, 0.225))
+        mean = torch.tensor(mean, device=img.device).view(3,1,1)
+        std  = torch.tensor(std,  device=img.device).view(3,1,1)
+        return (img*std + mean).clamp(0,1)
+
+    def _norm01(self, x: torch.Tensor):
+        x = x - x.amin(dim=(-2,-1), keepdim=True)
+        x = x / (x.amax(dim=(-2,-1), keepdim=True) + 1e-6)
+        return x
+
+    def _make_gt_heatmap_from_point(self, gp_xy, H, W, sigma=7.0):
+        x0 = gp_xy[0].item() * (W-1); y0 = gp_xy[1].item() * (H-1)
+        ys = torch.arange(H, device=gp_xy.device).float().view(H,1)
+        xs = torch.arange(W, device=gp_xy.device).float().view(1,W)
+        return torch.exp(-((xs-x0)**2 + (ys-y0)**2)/(2*sigma*sigma))
+
+    def _viz_figure(self, img_3chw, pred_hm, gt_hm, gp_pred_xy01, gp_gt_xy01, title_left="Pred", title_right="GT"):
+        # img_3chw: [3,H,W], pred_hm/gt_hm: [Hh,Wh]（可与H,W不同）
+        import numpy as np
+        img = self._denorm_image(img_3chw).detach().cpu().numpy().transpose(1,2,0)  # H,W,3
+        H, W = img.shape[:2]
+
+        # 对齐热图尺寸
+        if pred_hm.shape[-2:] != (H, W):
+            pred_hm = F.interpolate(pred_hm[None,None], size=(H,W), mode="bilinear", align_corners=False)[0,0]
+        if gt_hm.shape[-2:] != (H, W):
+            gt_hm = F.interpolate(gt_hm[None,None], size=(H,W), mode="bilinear", align_corners=False)[0,0]
+
+        pred_hm = self._norm01(pred_hm.unsqueeze(0)).squeeze(0).detach().cpu().numpy()
+        gt_hm   = self._norm01(gt_hm.unsqueeze(0)).squeeze(0).detach().cpu().numpy()
+
+        x_pred, y_pred = gp_pred_xy01[0].item()*(W-1), gp_pred_xy01[1].item()*(H-1)
+        x_gt,   y_gt   = gp_gt_xy01[0].item()*(W-1),   gp_gt_xy01[1].item()*(H-1)
+
+        fig, axes = plt.subplots(1, 2, figsize=(10,4), dpi=140)
+        for ax, hm, title in zip(axes, [pred_hm, gt_hm], [title_left, title_right]):
+            ax.imshow(img)
+            ax.imshow(hm, cmap="jet", alpha=0.45, vmin=0, vmax=1)
+            ax.scatter([x_gt],   [y_gt],   c="red",  s=28, marker="x", label="GT")
+            ax.scatter([x_pred], [y_pred], c="lime", s=28, marker="o", facecolors="none", label="Pred")
+            ax.set_title(title); ax.axis("off")
+        axes[0].legend(loc="lower right", fontsize=8)
+        fig.tight_layout()
+        return fig
+
+    def _save_fig(self, fig, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(path), dpi=140, bbox_inches="tight")
+        plt.close(fig)
+
+    def _metrics_text_from_running_states(self, dataset, batch_dist_vals=None):
+        """
+        dataset: 字符串，'gazefollow' 或其它
+        batch_dist_vals: 仅 gazefollow 分支可传入 (dist_to_avg, avg_dist, min_dist)
+        返回如 "AUC(run)=0.812 | Dist(run)=0.094" 或 "AUC(run)=0.801 | Dist(avg=5.3, min=2.1)"
+        """
+        try:
+            auc_run = float(self.metrics["test_auc"].compute())
+        except Exception:
+            auc_run = float("nan")
+
+        if dataset == "gazefollow":
+            # 你的 gazefollow 分支是“函数式”拿到当批 dist 值
+            if batch_dist_vals is not None:
+                _, avg_dist, min_dist = batch_dist_vals
+                dist_txt = f"avg={avg_dist:.3f}, min={min_dist:.3f}"
+            else:
+                dist_txt = "avg=NA, min=NA"
+            txt = f"AUC(run)={auc_run:.3f} | Dist({dist_txt})"
+        else:
+            # 其它数据集是 metric.update → 可直接 compute 得到“到目前为止”的运行值
+            try:
+                dist_run = float(self.metrics["test_dist"].compute())
+                txt = f"AUC(run)={auc_run:.3f} | Dist(run)={dist_run:.3f}"
+            except Exception:
+                txt = f"AUC(run)={auc_run:.3f}"
+        return txt
 
 # ==================================================================================================================== #
 #                                                SHARINGAN ARCHITECTURE                                                #
@@ -469,6 +619,7 @@ class Sharingan(nn.Module):
         decoder_hooks: list = [2, 5, 8, 11],
         decoder_hidden_dims: list = [96, 192, 384, 768],
         decoder_use_bn: bool = False,
+        object_memory_dim: int = 256,
     ):
 
         super().__init__()
@@ -535,14 +686,41 @@ class Sharingan(nn.Module):
             use_sigmoid=False,
         )
 
-    def forward(self, x):
+        self.obj_mem_adapter = nn.Sequential(
+            nn.Linear(object_memory_dim, self.token_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.token_dim, self.token_dim),
+        )
+        self.obj_mem_ln = nn.LayerNorm(self.token_dim)
+
+        self.obj_xattn = nn.MultiheadAttention(
+            embed_dim=self.token_dim,
+            num_heads=encoder_num_heads,
+            batch_first=True
+        )
+        self.obj_ln1 = nn.LayerNorm(self.token_dim)
+        self.obj_ffn = nn.Sequential(
+            nn.Linear(self.token_dim, 4 * self.token_dim),
+            nn.GELU(),
+            nn.Linear(4 * self.token_dim, self.token_dim),
+        )
+        self.obj_ln2 = nn.LayerNorm(self.token_dim)
+
+        self.obj_mem_builder = ObjectMemoryBuilder(
+                                token_dim=token_dim,
+                                object_memory_dim=object_memory_dim,   # 你 __init__ 里已有该超参，默认 256
+                                hooks=decoder_hooks,                   # 直接沿用 DPT 的 hooks
+                                hidden_dims=decoder_hidden_dims,       # 与 DPT 一致
+                                patch_size=patch_size,
+                            )
+
+    def forward(self, x, od_memory=None, od_pos=None, od_mask=None):
         # Expected x = {"image": image, "heads": heads, "head_bboxes": head_bboxes}
         b, c, h, w = x["image"].shape
         _, n, _, _, _ = x["heads"].shape  # n = total nb of people
 
         # Encode Gaze Tokens ===================================================
         gaze_tokens, gaze_vec = self.gaze_encoder(x["heads"], x["head_bboxes"])  # (b, n, d), (b, n, 2)
-
         # Tokenize Inputs ===================================================
         image_tokens = self.image_tokenizer(x["image"])  # (b, t, d) / t = num_tokens, d = token_dim
         input_tokens = torch.cat([image_tokens, gaze_tokens], dim=1)  # (b, t+n, d)
@@ -550,6 +728,44 @@ class Sharingan(nn.Module):
 
         # Encode Tokens =====================================================
         output_tokens = self.encoder(input_tokens, return_all_layers=True)  # (b, t+n+g, d) / +g for global tokens / for DPT
+
+        if od_memory is None:
+            if hasattr(self, "obj_mem_builder") and (self.obj_mem_builder is not None):
+                od_memory, od_pos, od_mask = self.obj_mem_builder(output_tokens, image_size=(h, w))
+            else:
+                od_memory, od_pos, od_mask = None, None, None
+
+        # 5) object->gaze 跨注意：用对象记忆条件化“最后一层”的 gaze tokens  ===========
+        if od_memory is not None:
+            # K/V：对象记忆 + 位置，维度适配到 token_dim
+            kv = od_memory if od_pos is None else (od_memory + od_pos)               # [B, L, Cobj]
+            kv = self.obj_mem_ln(self.obj_mem_adapter(kv))                            # [B, L, token_dim]
+
+            # Q：取最后一层输出里的 gaze 段作为查询（保持 batch_first）
+            q = output_tokens[-1][:, t : t + n, :]                                    # [B, N, token_dim]
+
+            attn_out, _ = self.obj_xattn(q, kv, kv, key_padding_mask=od_mask)         # [B, N, token_dim]
+            q = self.obj_ln1(q + attn_out)
+            q_ffn = self.obj_ffn(q)
+            gaze_tokens_cond = self.obj_ln2(q + q_ffn)                                # [B, N, token_dim]
+
+            # 用条件化后的 gaze tokens 覆盖最后一层的 gaze 段
+            last = output_tokens[-1]
+            output_tokens[-1] = torch.cat(
+                [last[:, :t, :], gaze_tokens_cond, last[:, t + n :, :]],
+                dim=1
+            )
+            # 同步覆盖 DPT 的 hooks 层，保证各尺度都读到条件化的人特定 token
+            if hasattr(self, "decoder_hooks"):
+                for hidx in self.decoder_hooks:
+                    layer_tokens = output_tokens[hidx]
+                    output_tokens[hidx] = torch.cat(
+                        [layer_tokens[:, :t, :], gaze_tokens_cond, layer_tokens[:, t + n :, :]],
+                        dim=1
+                    )
+        else:
+            gaze_tokens_cond = gaze_tokens  # 回退：不做跨注意
+
         # Keep only gaze tokens (discard image tokens)
         output_gaze_tokens = output_tokens[-1][:, t : t + n, :].reshape(b * n, -1)
 
@@ -1165,3 +1381,214 @@ class SpatialInputTokenizer(nn.Module):
         x = x_tokens + x_pos_emb
 
         return x
+
+# class DINOEncoderAdapter(nn.Module):
+#     def __init__(self, dino_cfg, out_dim=256):
+#         super().__init__()
+#         from DINO.models.dino.backbone import build_backbone 
+#         from DINO.models.dino.deformable_transformer import build_deformable_transformer
+#         self.backbone = build_backbone(dino_cfg)
+#         self.transformer = build_deformable_transformer(dino_cfg)
+#         self.proj = nn.Linear(dino_cfg.MODEL.DIM, out_dim)  # 若维度不同，做线性适配
+
+#     def forward(self, images: torch.Tensor):
+#         """
+#         images: [B, 3, H, W]
+#         返回 (od_memory, od_pos, od_mask) 与上面 ObjectMemoryBuilder 一致
+#         """
+#         # 1) 提取多尺度特征 (list of [B, C, Hi, Wi]) 与 mask
+#         srcs, masks, pos_embeds = self.backbone(images)
+
+#         # 2) 送入 encoder，得到 memory（通常是 list -> flatten）
+#         src_flatten, mask_flatten, pos_flatten, spatial_shapes, level_start_index, valid_ratios = \
+#             flatten_multi_level(srcs, masks, pos_embeds)  # 你可自己写个工具函数
+
+#         memory = self.transformer.encoder(
+#             src_flatten, spatial_shapes, level_start_index, valid_ratios, key_padding_mask=mask_flatten, pos=pos_flatten
+#         )  # [B, L, Cenc]
+
+#         od_memory = self.proj(memory)                # [B, L, 256] -> 与 Sharingan 的 object_memory_dim 一致
+#         od_pos    = self.proj(pos_flatten)           # [B, L, 256]
+#         od_mask   = mask_flatten                     # [B, L] (bool)
+#         return od_memory, od_pos, od_mask
+
+# def flatten_multi_level(
+#     srcs: List[torch.Tensor],
+#     masks: Optional[List[torch.Tensor]] = None,
+#     pos_embeds: Optional[List[torch.Tensor]] = None,
+# ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+#     """
+#     Args:
+#         srcs:       list of [B, C, Hi, Wi]，多尺度特征（从 backbone 出来）
+#         masks:      list of [B, Hi, Wi] (bool)，True=padding，False=有效像素；若 None 将自动创建全 False
+#         pos_embeds: list of [B, C, Hi, Wi]，与每个 src 对齐；若 None 将按 2D sin-cos 生成
+
+#     Returns:
+#         src_flatten:   [B, sum(Hi*Wi), C]
+#         mask_flatten:  [B, sum(Hi*Wi)] (bool)
+#         pos_flatten:   [B, sum(Hi*Wi), C]
+#         spatial_shapes:[L, 2]，每层的 (Hi, Wi)
+#         level_start_index: [L]，每层在拼接序列中的起始 index
+#         valid_ratios:  [B, L, 2]，每层 (valid_w_ratio, valid_h_ratio)
+
+#     说明：
+#     - 输出张量的 level 顺序与传入的 srcs 顺序一致（通常从低分辨率到高分辨率，或反之，保持一致即可）。
+#     - mask 的语义遵循 Deformable-DETR：True 表示 padding（无效），False 表示有效像素。
+#     """
+#     assert isinstance(srcs, (list, tuple)) and len(srcs) > 0, "srcs must be a non-empty list of tensors"
+#     L = len(srcs)
+#     B, C, H0, W0 = srcs[0].shape
+
+#     # 准备 masks
+#     if masks is None:
+#         masks = [torch.zeros((B, s.shape[2], s.shape[3]), dtype=torch.bool, device=srcs[0].device) for s in srcs]
+#     else:
+#         assert len(masks) == L and all(m.dtype == torch.bool for m in masks), "masks must be bool and match srcs length"
+
+#     # 准备 pos_embeds（若未提供，按 2D sin-cos 生成，与各层 C/空间尺寸一致）
+#     if pos_embeds is None:
+#         from src.utils.common import build_2d_sincos_posemb  # 你工程里已有
+#         pos_embeds = []
+#         for s in srcs:
+#             B, C, H, W = s.shape
+#             pos = build_2d_sincos_posemb(h=H, w=W, embed_dim=C).to(device=s.device, dtype=s.dtype)  # [1, C, H, W]
+#             pos = pos.expand(B, -1, -1, -1)  # [B, C, H, W]
+#             pos_embeds.append(pos)
+#     else:
+#         assert len(pos_embeds) == L, "pos_embeds must match srcs length"
+
+#     src_flatten, mask_flatten, pos_flatten = [], [], []
+#     spatial_shapes = []
+
+#     for lvl in range(L):
+#         src = srcs[lvl]               # [B, C, Hi, Wi]
+#         mask = masks[lvl]             # [B, Hi, Wi] (bool)
+#         pos = pos_embeds[lvl]         # [B, C, Hi, Wi]
+#         B, C, H, W = src.shape
+
+#         spatial_shapes.append([H, W])
+
+#         # 展平为序列：HW 作为序列长度维度
+#         src = src.flatten(2).transpose(1, 2).contiguous()    # [B, HW, C]
+#         pos = pos.flatten(2).transpose(1, 2).contiguous()    # [B, HW, C]
+#         mask = mask.flatten(1).contiguous()                  # [B, HW]
+
+#         src_flatten.append(src)
+#         pos_flatten.append(pos)
+#         mask_flatten.append(mask)
+
+#     src_flatten  = torch.cat(src_flatten,  dim=1)  # [B, sum(HW), C]
+#     pos_flatten  = torch.cat(pos_flatten,  dim=1)  # [B, sum(HW), C]
+#     mask_flatten = torch.cat(mask_flatten, dim=1)  # [B, sum(HW)]
+
+#     spatial_shapes = torch.as_tensor(spatial_shapes, dtype=torch.long, device=src_flatten.device)  # [L, 2]
+#     # 每层起始 index：例如 [0, H0W0, H0W0+H1W1, ...]
+#     level_elems = (spatial_shapes[:, 0] * spatial_shapes[:, 1]).to(torch.long)
+#     level_start_index = torch.cat([level_elems.new_zeros(1), level_elems.cumsum(0)[:-1]], dim=0)   # [L]
+
+#     # 计算 valid ratios（假设 padding 在右与下）
+#     valid_ratios = torch.stack([get_valid_ratio(m) for m in masks], dim=1)  # [B, L, 2] -> (ratio_w, ratio_h)
+
+#     return src_flatten, mask_flatten, pos_flatten, spatial_shapes, level_start_index, valid_ratios
+
+
+# @torch.no_grad()
+# def get_valid_ratio(mask: torch.Tensor) -> torch.Tensor:
+#     """
+#     Deformable-DETR/DINO 用的有效比例估计。
+#     假设 padding 发生在右侧与下方（常见于把图片 pad 到多尺度特征能被整除的情况）。
+
+#     Args:
+#         mask: [B, H, W] (bool)  True=padding, False=有效
+
+#     Returns:
+#         ratios: [B, 2] = (valid_w_ratio, valid_h_ratio)
+#     """
+#     assert mask.dtype == torch.bool and mask.ndim == 3
+#     B, H, W = mask.shape
+#     # 有效像素统计（沿 height/width 方向，统计非 padding 的最大有效范围）
+#     # 参考官方实现：通过首列/首行统计有效行/列数量
+#     valid_H = (~mask).any(dim=2).float().sum(dim=1)  # 每个样本有效的行数
+#     valid_W = (~mask).any(dim=1).float().sum(dim=1)  # 每个样本有效的列数
+#     ratio_h = valid_H / float(H)
+#     ratio_w = valid_W / float(W)
+#     return torch.stack([ratio_w, ratio_h], dim=-1)   # [B, 2]
+
+class ObjectMemoryBuilder(nn.Module):
+    """
+    从 ViT encoder 的 token（在 hooks 层位）重建多尺度特征，形成：
+      - od_memory: [B, L, Cobj]
+      - od_pos:    [B, L, Cobj]  (2D正余弦位置编码)
+      - od_mask:   [B, L]        (全 False，表示无 padding)
+    其中 L = sum_i (Hi * Wi)，i 对应 1/32,1/16,1/8,1/4 多尺度。
+    """
+    def __init__(
+        self,
+        token_dim: int,
+        object_memory_dim: int,
+        hooks: List[int],
+        hidden_dims: List[int],
+        patch_size: Union[int, Tuple[int, int]] = 16,
+    ):
+        super().__init__()
+        self.token_dim = token_dim
+        self.obj_dim = object_memory_dim
+        self.hooks = hooks
+        self.patch_size = pair(patch_size)
+        # 与 ConditionalDPTDecoder 一致的尺度顺序
+        self.factors = [4, 8, 16, 32][-len(hooks):]
+
+        # 用与 DPT 相同的 Reassemble，把 token->多尺度特征图
+        self.reassemble_blocks = nn.ModuleDict(
+            {
+                f"r{factor}": Reassemble(
+                    factor=factor,
+                    hidden_dim=hidden_dims[idx],
+                    feature_dim=self.obj_dim,   # 注意：这里直接输出到 object_memory_dim
+                    token_dim=self.token_dim,
+                )
+                for idx, factor in enumerate(self.factors)
+            }
+        )
+
+    @torch.no_grad()
+    def _build_pos(self, B: int, H: int, W: int, device, dtype):
+        # 正余弦位置编码，维度对齐到 obj_dim
+        pos = build_2d_sincos_posemb(h=H, w=W, embed_dim=self.obj_dim).to(device=device, dtype=dtype)  # [1, C, H, W]
+        return pos.expand(B, -1, -1, -1)  # [B, C, H, W]
+
+    def forward(self, encoder_layers: List[torch.Tensor], image_size: Tuple[int, int]):
+        """
+        encoder_layers: ViT 每一层输出（你在 ViTEncoder.forward(return_all_layers=True) 已经返回）
+        image_size: (Himg, Wimg)，例如 (224, 224)
+        """
+        img_h, img_w = image_size
+        patch_h, patch_w = self.patch_size
+        feat_h = img_h // patch_h
+        feat_w = img_w // patch_w
+        t = feat_h * feat_w  # 每层图像 token 数
+
+        # 取出 hooks 指定的若干层的 tokens
+        selected = [encoder_layers[hook] for hook in self.hooks]  # 每个 shape: [B, T+N+G, D]
+        # 仅取图像 tokens（不含 gaze/global）
+        img_layers = [tok[:, 0:t, :] for tok in selected]         # [B, T, D]
+        # 还原成空间特征图
+        img_layers = [
+            einops.rearrange(l, "b (fh fw) d -> b d fh fw", fh=feat_h, fw=feat_w) for l in img_layers
+        ]  # -> [B, D, FeatH, FeatW]
+
+        feats, poss, masks = [], [], []
+        # 与 DPT 相同：从深到浅（32,16,8,4）
+        for factor, img_layer in zip(self.factors[::-1], img_layers[::-1]):
+            f = self.reassemble_blocks[f"r{factor}"](img_layer)  # [B, Cobj, H/f, W/f]
+            B, C, H, W = f.shape
+            pos = self._build_pos(B, H, W, f.device, f.dtype)    # [B, Cobj, H, W]
+
+            feats.append(einops.rearrange(f,   "b c h w -> b (h w) c"))
+            poss.append(einops.rearrange(pos, "b c h w -> b (h w) c"))
+            masks.append(torch.zeros(B, H*W, dtype=torch.bool, device=f.device))
+
+        od_memory = torch.cat(feats, dim=1)  # [B, L, Cobj]
+        od_pos    = torch.cat(poss,  dim=1)  # [B, L, Cobj]
+        od_mask   = torch.cat(masks, dim=1)  # [B, L]
+        return od_memory, od_pos, od_mask

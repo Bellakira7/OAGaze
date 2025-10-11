@@ -9,7 +9,7 @@
 ## Create a timestamp-based folder for the experiment
 DATE=$(date +"%Y-%m-%d")
 TIME=$(date +"%H-%M-%S")
-EXPERIMENT_PATH="experiments/debug/$DATE/$TIME"
+EXPERIMENT_PATH="experiments/goosync/$DATE/$TIME"
 mkdir -p "$EXPERIMENT_PATH"
 
 ## Copy a code snapshot
@@ -19,4 +19,4 @@ cp -r "src" "main.py" "$EXPERIMENT_PATH"
 cd "$EXPERIMENT_PATH"
 
 ## Launch experiment
-CUDA_VISIBLE_DEVICES=0 python main.py --config-name "config_gooreal" # update accordingly
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python main.py --config-name "config_gooreal" # update accordingly
