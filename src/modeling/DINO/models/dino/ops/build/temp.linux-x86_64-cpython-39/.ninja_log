@@ -1,0 +1,4 @@
+# ninja log v5
+0	4074	1760427937692601126	/home/kong/ylq/sharingan/src/modeling/DINO/models/dino/ops/build/temp.linux-x86_64-cpython-39/home/kong/ylq/sharingan/src/modeling/DINO/models/dino/ops/src/cpu/ms_deform_attn_cpu.o	c41cc3f226baf123
+0	12638	1760427946255559619	/home/kong/ylq/sharingan/src/modeling/DINO/models/dino/ops/build/temp.linux-x86_64-cpython-39/home/kong/ylq/sharingan/src/modeling/DINO/models/dino/ops/src/vision.o	b8c1fb38dbead3da
+0	14274	1760427947893551679	/home/kong/ylq/sharingan/src/modeling/DINO/models/dino/ops/build/temp.linux-x86_64-cpython-39/home/kong/ylq/sharingan/src/modeling/DINO/models/dino/ops/src/cuda/ms_deform_attn_cuda.o	6ffb6ff907b3577a

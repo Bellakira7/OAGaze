@@ -20,6 +20,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torchvision.ops.boxes import nms
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from util import box_ops
 from util.misc import (NestedTensor, nested_tensor_from_tensor_list,
@@ -267,7 +270,28 @@ class DINO(nn.Module):
             assert targets is None
             input_query_bbox = input_query_label = attn_mask = dn_meta = None
 
-        hs, reference, hs_enc, ref_enc, init_box_proposal = self.transformer(srcs, masks, input_query_bbox, poss,input_query_label,attn_mask)
+        hs, reference, hs_enc, ref_enc, init_box_proposal, od_memory, od_pos, od_mask = self.transformer(srcs, masks, input_query_bbox, poss,input_query_label,attn_mask)
+        B = od_memory.shape[0]
+        spatial_shapes = torch.as_tensor(
+            [[src.shape[2], src.shape[3]] for src in srcs],  # [(H1,W1), (H2,W2), ...]
+            dtype=torch.long,
+            device=od_memory.device
+        )
+        od_xy_list = []
+        start = 0
+        for (H, W) in spatial_shapes.tolist():
+            length = H * W
+            yy, xx = torch.meshgrid(
+                torch.linspace(0.5 / H, 1 - 0.5 / H, H, device=od_memory.device),
+                torch.linspace(0.5 / W, 1 - 0.5 / W, W, device=od_memory.device),
+                indexing="ij"
+            )
+            xy = torch.stack([xx, yy], dim=-1).reshape(1, H * W, 2).expand(B, -1, -1)
+            od_xy_list.append(xy)
+            start += length
+
+        od_xy = torch.cat(od_xy_list, dim=1)  # [B, L, 2]
+        
         # In case num object=0
         hs[0] += self.label_enc.weight[0,0]*0.0
 
@@ -319,7 +343,7 @@ class DINO(nn.Module):
 
         out['dn_meta'] = dn_meta
 
-        return out
+        return out, od_memory, od_pos, od_mask, od_xy
 
     @torch.jit.unused
     def _set_aux_loss(self, outputs_class, outputs_coord):
@@ -708,7 +732,7 @@ def build_dino(args):
     # if args.dataset_file == 'vanke':
     #     num_classes = 51
     num_classes = args.num_classes
-    device = torch.device(args.device)
+    # device = torch.device(args.device)
 
     backbone = build_backbone(args)
 
@@ -808,7 +832,7 @@ def build_dino(args):
     criterion = SetCriterion(num_classes, matcher=matcher, weight_dict=weight_dict,
                              focal_alpha=args.focal_alpha, losses=losses,
                              )
-    criterion.to(device)
+    # criterion.to(device)
     postprocessors = {'bbox': PostProcess(num_select=args.num_select, nms_iou_threshold=args.nms_iou_threshold)}
     if args.masks:
         postprocessors['segm'] = PostProcessSegm()

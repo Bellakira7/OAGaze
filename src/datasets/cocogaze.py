@@ -82,6 +82,7 @@ from src.utils.common import (
     square_bbox,
 )
 
+from pycocotools.coco import COCO
 
 IMG_MEAN = [0.44232, 0.40506, 0.36457]
 IMG_STD = [0.28674, 0.27776, 0.27995]
@@ -1139,6 +1140,10 @@ class COCOGazeDataset(Dataset):
             self.ann_file = os.path.join(self.root, "annotations", f"{self.mode}_{split}.json")
         else:
             self.ann_file = os.path.join(self.root, "annotations", f"{self.mode}_val.json")
+        # self.coco = COCO(self.ann_file)
+        # if "info" not in self.coco.dataset:
+        #     self.coco.dataset["info"] = {"description": "auto-added"}
+        #     self.coco.createIndex()
         self.root_heads = root_heads if root_heads is not None else os.path.join(self.root, "heads")
         self.split = split
         self.transform = transform
@@ -1151,7 +1156,7 @@ class COCOGazeDataset(Dataset):
         self.head_box_margin = head_box_margin
         self.head_box_expand_k = head_box_expand_k
 
-        self.images, self.gaze_anns = self._load_coco()
+        self.images, self.gaze_anns, self.anns, self.image_to_det_anns = self._load_coco()
         # 统一按“逐标注”计数
         self.length = len(self.gaze_anns)
 
@@ -1161,6 +1166,7 @@ class COCOGazeDataset(Dataset):
             data = json.load(f)
         images = {img["id"]: img for img in data.get("images", [])}
         gaze_anns = data.get("annotations_gaze", [])
+        anns = data.get("annotations", [])
         # Filter out entries without valid image_id or head_point
         valid = []
         for i, ann in enumerate(gaze_anns):
@@ -1170,7 +1176,21 @@ class COCOGazeDataset(Dataset):
                 continue
             ann = {**ann, "_index": i}
             valid.append(ann)
-        return images, valid
+
+        valid_det = []
+        for i, ann in enumerate(anns):
+            img = images.get(ann.get("image_id"))
+            if img is None:
+                continue
+            ann = {**ann, "_index": i}
+            valid_det.append(ann)
+
+        image_to_det_anns = {}
+        for a in valid_det:
+            img_id = a["image_id"]
+            image_to_det_anns.setdefault(img_id, []).append(a)
+
+        return images, valid, valid_det, image_to_det_anns
 
     @staticmethod
     def _clamp_box_xyxy(box: torch.Tensor, w: int, h: int) -> torch.Tensor:
@@ -1222,6 +1242,7 @@ class COCOGazeDataset(Dataset):
     def __getitem__(self, index: int) -> Dict:
         # 统一的“单标注”路径（train/val/test 相同）
         ann = self.gaze_anns[index]
+        det_ann = self.anns[index]
         img_info = self.images[ann["image_id"]]
         file_name = img_info["file_name"]
         if os.path.isabs(file_name):
@@ -1283,9 +1304,34 @@ class COCOGazeDataset(Dataset):
         gaze_box[2:] += gaze_box[:2]
         gaze_bbox_norm = gaze_box / torch.tensor([w, h, w, h], dtype=torch.float32)
         gaze_bbox_norm = torch.clamp(gaze_bbox_norm, 0.0, 1.0)
+
+        det_boxes, det_labels = [], []
+        for a in self.image_to_det_anns.get(ann["image_id"], []):
+            x, y, w_box, h_box = a["bbox"]
+            det_boxes.append([x + 0.5 * w_box, y + 0.5 * h_box, w_box, h_box])
+            det_labels.append(a["category_id"])
+
+        if len(det_boxes) > 0:
+            det_boxes = torch.as_tensor(det_boxes, dtype=torch.float32) / torch.tensor([w, h, w, h])
+            det_boxes = torch.clamp(det_boxes, 0.0, 1.0)
+            det_labels = torch.as_tensor(det_labels, dtype=torch.int64)
+        else:
+            det_boxes = torch.zeros((0, 4), dtype=torch.float32)
+            det_labels = torch.zeros((0,), dtype=torch.int64)
+
+        # --- DINO 期望的 target 结构 ---
+        target = {
+            "boxes": det_boxes,          # [N,4] normalized
+            "labels": det_labels,        # [N]
+            "image_id": torch.tensor([ann["image_id"]]),
+            "orig_size": torch.as_tensor([h, w]),
+            "size": torch.as_tensor([h, w]),
+        }
+
         # --- build sample ---
         sample: Dict = {
             "image": image,
+            "target": target,
             "heads": heads,
             "head_bboxes": head_bboxes_norm,
             "gaze_bbox": gaze_bbox_norm,
@@ -1332,7 +1378,7 @@ class COCOGazeDataset(Dataset):
         # --- optional head masks ---
         if self.return_head_mask:
             sample["head_masks"] = generate_mask(sample["head_bboxes"], new_w, new_h)
-
+        # import pdb;pdb.set_trace()
         return sample
 
 class COCOGazeDataModule(pl.LightningDataModule):
@@ -1465,12 +1511,14 @@ class COCOGazeDataModule(pl.LightningDataModule):
             )
 
     def train_dataloader(self):
+        test = self.train_dataset[0]
         return DataLoader(
             self.train_dataset,
             batch_size=self.batch_size["train"],
             shuffle=True,
             num_workers=4,
             pin_memory=True,
+            collate_fn=collate_fn,
         )
 
     def val_dataloader(self):
@@ -1481,6 +1529,7 @@ class COCOGazeDataModule(pl.LightningDataModule):
             shuffle=False,
             num_workers=4,
             pin_memory=True,
+            collate_fn=collate_fn,
         )
 
     def test_dataloader(self):
@@ -1491,4 +1540,24 @@ class COCOGazeDataModule(pl.LightningDataModule):
             shuffle=False,
             num_workers=4,
             pin_memory=True,
+            collate_fn=collate_fn,
         )
+
+def collate_fn(samples):
+    batch = {
+        "image": torch.stack([s["image"] for s in samples]),   # torch.Tensor [B,3,H,W]
+        "target": [s["target"] for s in samples],
+        "heads": torch.stack([s["heads"] for s in samples]),
+        "head_centers": torch.stack([s["head_centers"] for s in samples]),
+        "gaze_heatmap": torch.stack([s["gaze_heatmap"] for s in samples]),
+        "gaze_vec": torch.stack([s["gaze_vec"] for s in samples]),
+        "gaze_bbox": torch.stack([s["gaze_bbox"] for s in samples]),
+        "gaze_pt": torch.stack([s["gaze_pt"] for s in samples]),
+        "inout": torch.stack([s["inout"] for s in samples]),
+        "head_bboxes": torch.stack([s["head_bboxes"] for s in samples]),
+        "img_size": torch.stack([s["img_size"] for s in samples]),
+        "path": [s["path"] for s in samples],
+        "id": [s["id"] for s in samples],
+    }
+
+    return batch
