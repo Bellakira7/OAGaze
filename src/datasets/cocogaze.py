@@ -1287,7 +1287,9 @@ class COCOGazeDataset(Dataset):
 
         # --- gaze point ---
         gaze_pt_px = ann.get("gaze_point", [-1.0, -1.0])
+        
         gaze_pt = torch.tensor(gaze_pt_px, dtype=torch.float32)
+        gaze_cat_id = ann.get("category_id", None)
         inout_v = ann.get("inout", None)
         if inout_v is None:
             inout_v = 0 if (gaze_pt[0] < 0 or gaze_pt[1] < 0) else 1
@@ -1335,6 +1337,7 @@ class COCOGazeDataset(Dataset):
             "heads": heads,
             "head_bboxes": head_bboxes_norm,
             "gaze_bbox": gaze_bbox_norm,
+            "class": torch.tensor(gaze_cat_id), 
             "gaze_pt": gaze_pt,
             "inout": inout,
             "id": ann.get("id", ann.get("_index", index)),
@@ -1378,7 +1381,6 @@ class COCOGazeDataset(Dataset):
         # --- optional head masks ---
         if self.return_head_mask:
             sample["head_masks"] = generate_mask(sample["head_bboxes"], new_w, new_h)
-        # import pdb;pdb.set_trace()
         return sample
 
 class COCOGazeDataModule(pl.LightningDataModule):
@@ -1551,6 +1553,7 @@ def collate_fn(samples):
         "head_centers": torch.stack([s["head_centers"] for s in samples]),
         "gaze_heatmap": torch.stack([s["gaze_heatmap"] for s in samples]),
         "gaze_vec": torch.stack([s["gaze_vec"] for s in samples]),
+        "class": torch.stack([s["class"] for s in samples]),
         "gaze_bbox": torch.stack([s["gaze_bbox"] for s in samples]),
         "gaze_pt": torch.stack([s["gaze_pt"] for s in samples]),
         "inout": torch.stack([s["inout"] for s in samples]),

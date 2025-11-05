@@ -24,7 +24,7 @@ data:
     return_head_mask: False
     image_size: 224
     heatmap_size: 64
-    heatmap_sigma: 6
+    heatmap_sigma: 3 #6
     stride: 1 # temporal stride for video datasets
     gf:
         root: /home/kong/dataset/gazefollow
@@ -39,6 +39,9 @@ data:
         root: </path/to>/ChildPlay
         root_heads: </path/to>/ChildPlay-head/images
         num_train_samples: 192220
+    # gooreal:
+    #     root: /home/kong/dataset/gooreal/data1/gcx002/Datasets/gooreal/gooreal
+    #     num_train_samples: 3609
     gooreal:
         root: /home/kong/dataset/goosync/data1/gcx002/Datasets/goosynth/synth_to_gaze-dino/goosynth
         num_train_samples: 172800 #3609
@@ -71,7 +74,7 @@ model:
 dino:
     data_aug_scale_overlap: None
     pretrained_path: /home/kong/ylq/sharingan/weights/checkpoint_best_regular.pth #/home/kong/ylq/sharingan/weights/checkpoint0033_4scale.pth
-    freeze: false
+    freeze: true
     enable: true       
     topk: 100               # 选取用于打分的Top-K候选框
     score_thr: 0.3          # 候选过滤分数阈值（若不想过滤可设为0.0）

@@ -351,123 +351,236 @@ class GFTestAUC(tm.Metric):
         auc = self.sum_auc / self.num_obs
         return auc
 
+import torch
+import torchmetrics as tm
+
 class wUoC(tm.Metric):
     """
-    Weighted Union over Closure (wUoC) from GaTector.
+    VOC-style mean Average Precision (mAP) using wUoC overlap instead of IoU.
 
-    连续版: 返回平均 wUoC（标量）
-    阈值版: 统计 wUoC >= t 的命中率（类似 IoU@0.5 / @0.75）
+    定义：
+        wUoC = min(p/g, g/p) * ((p ∪ g) / a)
+        p = 预测框面积, g = GT框面积, a = 两框最小包络框面积
 
-    定义:
-        wUoC = min(p/g, g/p) * ( (p ∪ g) / a )
-      其中:
-        p = 预测框面积
-        g = GT 框面积
-        a = 两框最小包络框(closure)面积
-    注:
-      - 与 mSoC 不同，本实现保留“无交集”的样本（交并比由 (p∪g)/a 给出）
-      - 对退化框/零面积采用 eps 保护，避免除零
+    用法：
+        metric = wUoC_AP(min_overlap=0.5)
+        metric.update(pred_boxes, gt_boxes, pred_scores, gt_labels)
+        result = metric.compute()
     """
 
     higher_is_better: bool = True
     full_state_update: bool = False
 
-    def __init__(self, thresholds=None, eps: float = 1e-6, **kwargs):
+    def __init__(self, min_overlap: float = 0.5, eps: float = 1e-6, **kwargs):
         super().__init__(**kwargs)
+        self.min_overlap = min_overlap
         self.eps = eps
+        self.add_state("all_detections", default=[], dist_reduce_fx="cat")
+        self.add_state("all_ground_truths", default=[], dist_reduce_fx="cat")
 
-        # 连续版累计
-        self.add_state("sum_wuoc", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.add_state("num_samples", default=torch.tensor(0.0), dist_reduce_fx="sum")
-
-        # 阈值版（可选）
-        if thresholds is None:
-            self._thresholds = None
-            # 为分布式保持形状一致性，放一个占位
-            self.add_state("thr_hits", default=torch.tensor(0.0), dist_reduce_fx="sum")
-        else:
-            if not isinstance(thresholds, (list, tuple)):
-                thresholds = [thresholds]
-            thr = sorted(set(float(t) for t in thresholds))
-            self.register_buffer("thresholds", torch.tensor(thr, dtype=torch.float32), persistent=False)
-            self._thresholds = True
-            self.add_state("thr_hits", default=torch.zeros(len(thr), dtype=torch.float32), dist_reduce_fx="sum")
-
+    # ---- 基础几何函数 ----
     @staticmethod
-    def _box_area(box: torch.Tensor):
-        # box: [N,4] (x1,y1,x2,y2)
+    def _area(box):
         return (box[:, 2] - box[:, 0]).clamp(0) * (box[:, 3] - box[:, 1]).clamp(0)
 
     @staticmethod
-    def _box_union_area(b1: torch.Tensor, b2: torch.Tensor):
-        a1 = wUoC._box_area(b1)
-        a2 = wUoC._box_area(b2)
-        ix1 = torch.max(b1[:, 0], b2[:, 0])
-        iy1 = torch.max(b1[:, 1], b2[:, 1])
-        ix2 = torch.min(b1[:, 2], b2[:, 2])
-        iy2 = torch.min(b1[:, 3], b2[:, 3])
+    def _union(b1, b2):
+        a1, a2 = wUoC._area(b1), wUoC._area(b2)
+        ix1, iy1 = torch.max(b1[:, 0], b2[:, 0]), torch.max(b1[:, 1], b2[:, 1])
+        ix2, iy2 = torch.min(b1[:, 2], b2[:, 2]), torch.min(b1[:, 3], b2[:, 3])
         inter = (ix2 - ix1).clamp(0) * (iy2 - iy1).clamp(0)
         return a1 + a2 - inter
 
     @staticmethod
-    def _box_closure_area(b1: torch.Tensor, b2: torch.Tensor):
-        x1 = torch.min(b1[:, 0], b2[:, 0])
-        y1 = torch.min(b1[:, 1], b2[:, 1])
-        x2 = torch.max(b1[:, 2], b2[:, 2])
-        y2 = torch.max(b1[:, 3], b2[:, 3])
+    def _closure(b1, b2):
+        x1, y1 = torch.min(b1[:, 0], b2[:, 0]), torch.min(b1[:, 1], b2[:, 1])
+        x2, y2 = torch.max(b1[:, 2], b2[:, 2]), torch.max(b1[:, 3], b2[:, 3])
         return (x2 - x1).clamp(0) * (y2 - y1).clamp(0)
 
-    def update(self, pred_boxes: torch.Tensor, gt_boxes: torch.Tensor):
-        """
-        pred_boxes: [N,4] or [4]  (x1,y1,x2,y2)
-        gt_boxes:   [N,4] or [4]
-        """
-        if pred_boxes.ndim == 1:
-            pred_boxes = pred_boxes.unsqueeze(0)
-        if gt_boxes.ndim == 1:
-            gt_boxes = gt_boxes.unsqueeze(0)
-
-        p_area = self._box_area(pred_boxes)   # [N]
-        g_area = self._box_area(gt_boxes)     # [N]
-        a_area = self._box_closure_area(pred_boxes, gt_boxes)  # [N]
-        union_area = self._box_union_area(pred_boxes, gt_boxes)  # [N]
-
-        # 尺度权重 min(p/g, g/p)
+    def _wuoc(self, b1, b2):
         eps = self.eps
-        size_weight = torch.min(
-            p_area / (g_area + eps),
-            g_area / (p_area + eps)
-        )
+        p, g = self._area(b1), self._area(b2)
+        u, a = self._union(b1, b2), self._closure(b1, b2)
+        size_w = torch.min(p / (g + eps), g / (p + eps))
+        return size_w * (u / (a + eps))
 
-        wuoc = size_weight * (union_area / (a_area + eps))
+    # ---- 更新阶段 ----
+    def update(self, preds, gts, scores, labels):
+        """
+        preds: [N,4], 预测框
+        gts:   [M,4], GT 框
+        scores: [N], 预测置信度
+        labels: [N]  类别
+        """
+        dets = torch.cat([preds, scores[:, None], labels[:, None]], dim=1)  # x1,y1,x2,y2,score,label
+        gts_full = gts
+        self.all_detections.append(dets)
+        self.all_ground_truths.append(gts_full)
 
-        # 连续版累计
-        self.sum_wuoc += wuoc.sum()
-        self.num_samples += wuoc.numel()
-
-        # 阈值版累计
-        if self._thresholds:
-            thr = self.thresholds.to(wuoc.device)   # [T]
-            hits = (wuoc.unsqueeze(1) >= thr.unsqueeze(0)).sum(dim=0).to(self.thr_hits.dtype)  # [T]
-            self.thr_hits += hits
-
+    # ---- 计算阶段 ----
     def compute(self):
-        if self.num_samples > 0:
-            return self.sum_wuoc / self.num_samples
-        else:
-            return torch.tensor(0.0, device=self.device)
+        detections = torch.cat(self.all_detections, dim=0)
+        gts = torch.cat(self.all_ground_truths, dim=0)
+        if detections.numel() == 0 or gts.numel() == 0:
+            return torch.tensor(0.0)
 
-    def compute_thresholded(self):
-        """
-        返回:
-            {'wuoc': 平均值, 'wuoc@0.50': 命中率, ...}
-        """
-        out = {"msoc": self.compute()}
-        if self._thresholds:
-            total = torch.clamp(self.num_samples, min=1.0)
-            for i, thr in enumerate(self.thresholds.tolist()):
-                out[f"msoc@{thr:.2f}"] = (self.thr_hits[i] / total).to(self.device)
-        return out
+        labels = detections[:, 5].unique()
+        aps = []
+
+        for cls in labels:
+            cls_dets = detections[detections[:, 5] == cls]
+            cls_gts = gts[gts[:, 4] == cls] if gts.size(1) == 5 else gts
+
+            if cls_gts.numel() == 0:
+                continue
+
+            cls_dets = cls_dets[cls_dets[:, 4].argsort(descending=True)]
+            tp, fp = torch.zeros(len(cls_dets)), torch.zeros(len(cls_dets))
+            matched = torch.zeros(len(cls_gts))
+
+            for i, det in enumerate(cls_dets):
+                bb_det = det[:4].unsqueeze(0).repeat(len(cls_gts), 1)
+                bb_gt = cls_gts[:, :4]
+                wuoc_vals = self._wuoc(bb_det, bb_gt)
+                best_i = torch.argmax(wuoc_vals)
+                best = wuoc_vals[best_i]
+                if best >= self.min_overlap and not matched[best_i]:
+                    tp[i] = 1
+                    matched[best_i] = 1
+                else:
+                    fp[i] = 1
+
+            tp_cum, fp_cum = torch.cumsum(tp, 0), torch.cumsum(fp, 0)
+            rec = tp_cum / (len(cls_gts) + self.eps)
+            prec = tp_cum / (tp_cum + fp_cum + self.eps)
+            for i in range(len(prec) - 2, -1, -1):
+                prec[i] = torch.maximum(prec[i], prec[i + 1])
+            idx = torch.where(rec[1:] != rec[:-1])[0] + 1
+            ap = torch.sum((rec[idx] - rec[idx - 1]) * prec[idx])
+            aps.append(ap)
+
+        if len(aps) == 0:
+            return torch.tensor(0.0)
+        return torch.mean(torch.tensor(aps))
+
+
+# class wUoC(tm.Metric):
+#     """
+#     Weighted Union over Closure (wUoC) from GaTector.
+
+#     连续版: 返回平均 wUoC（标量）
+#     阈值版: 统计 wUoC >= t 的命中率（类似 IoU@0.5 / @0.75）
+
+#     定义:
+#         wUoC = min(p/g, g/p) * ( (p ∪ g) / a )
+#       其中:
+#         p = 预测框面积
+#         g = GT 框面积
+#         a = 两框最小包络框(closure)面积
+#     注:
+#       - 与 mSoC 不同，本实现保留“无交集”的样本（交并比由 (p∪g)/a 给出）
+#       - 对退化框/零面积采用 eps 保护，避免除零
+#     """
+
+#     higher_is_better: bool = True
+#     full_state_update: bool = False
+
+#     def __init__(self, thresholds=None, eps: float = 1e-6, **kwargs):
+#         super().__init__(**kwargs)
+#         self.eps = eps
+
+#         # 连续版累计
+#         self.add_state("sum_wuoc", default=torch.tensor(0.0), dist_reduce_fx="sum")
+#         self.add_state("num_samples", default=torch.tensor(0.0), dist_reduce_fx="sum")
+
+#         # 阈值版（可选）
+#         if thresholds is None:
+#             self._thresholds = None
+#             # 为分布式保持形状一致性，放一个占位
+#             self.add_state("thr_hits", default=torch.tensor(0.0), dist_reduce_fx="sum")
+#         else:
+#             if not isinstance(thresholds, (list, tuple)):
+#                 thresholds = [thresholds]
+#             thr = sorted(set(float(t) for t in thresholds))
+#             self.register_buffer("thresholds", torch.tensor(thr, dtype=torch.float32), persistent=False)
+#             self._thresholds = True
+#             self.add_state("thr_hits", default=torch.zeros(len(thr), dtype=torch.float32), dist_reduce_fx="sum")
+
+#     @staticmethod
+#     def _box_area(box: torch.Tensor):
+#         # box: [N,4] (x1,y1,x2,y2)
+#         return (box[:, 2] - box[:, 0]).clamp(0) * (box[:, 3] - box[:, 1]).clamp(0)
+
+#     @staticmethod
+#     def _box_union_area(b1: torch.Tensor, b2: torch.Tensor):
+#         a1 = wUoC._box_area(b1)
+#         a2 = wUoC._box_area(b2)
+#         ix1 = torch.max(b1[:, 0], b2[:, 0])
+#         iy1 = torch.max(b1[:, 1], b2[:, 1])
+#         ix2 = torch.min(b1[:, 2], b2[:, 2])
+#         iy2 = torch.min(b1[:, 3], b2[:, 3])
+#         inter = (ix2 - ix1).clamp(0) * (iy2 - iy1).clamp(0)
+#         return a1 + a2 - inter
+
+#     @staticmethod
+#     def _box_closure_area(b1: torch.Tensor, b2: torch.Tensor):
+#         x1 = torch.min(b1[:, 0], b2[:, 0])
+#         y1 = torch.min(b1[:, 1], b2[:, 1])
+#         x2 = torch.max(b1[:, 2], b2[:, 2])
+#         y2 = torch.max(b1[:, 3], b2[:, 3])
+#         return (x2 - x1).clamp(0) * (y2 - y1).clamp(0)
+
+#     def update(self, pred_boxes: torch.Tensor, gt_boxes: torch.Tensor):
+#         """
+#         pred_boxes: [N,4] or [4]  (x1,y1,x2,y2)
+#         gt_boxes:   [N,4] or [4]
+#         """
+#         if pred_boxes.ndim == 1:
+#             pred_boxes = pred_boxes.unsqueeze(0)
+#         if gt_boxes.ndim == 1:
+#             gt_boxes = gt_boxes.unsqueeze(0)
+
+#         p_area = self._box_area(pred_boxes)   # [N]
+#         g_area = self._box_area(gt_boxes)     # [N]
+#         a_area = self._box_closure_area(pred_boxes, gt_boxes)  # [N]
+#         union_area = self._box_union_area(pred_boxes, gt_boxes)  # [N]
+
+#         # 尺度权重 min(p/g, g/p)
+#         eps = self.eps
+#         size_weight = torch.min(
+#             p_area / (g_area + eps),
+#             g_area / (p_area + eps)
+#         )
+
+#         wuoc = size_weight * (union_area / (a_area + eps))
+
+#         # 连续版累计
+#         self.sum_wuoc += wuoc.sum()
+#         self.num_samples += wuoc.numel()
+
+#         # 阈值版累计
+#         if self._thresholds:
+#             thr = self.thresholds.to(wuoc.device)   # [T]
+#             hits = (wuoc.unsqueeze(1) >= thr.unsqueeze(0)).sum(dim=0).to(self.thr_hits.dtype)  # [T]
+#             self.thr_hits += hits
+
+#     def compute(self):
+#         if self.num_samples > 0:
+#             return self.sum_wuoc / self.num_samples
+#         else:
+#             return torch.tensor(0.0, device=self.device)
+
+#     def compute_thresholded(self):
+#         """
+#         返回:
+#             {'wuoc': 平均值, 'wuoc@0.50': 命中率, ...}
+#         """
+#         out = {"wuoc": self.compute()}
+#         if self._thresholds:
+#             total = torch.clamp(self.num_samples, min=1.0)
+#             for i, thr in enumerate(self.thresholds.tolist()):
+#                 out[f"wuoc@{thr:.2f}"] = (self.thr_hits[i] / total).to(self.device)
+#         return out
 
 class mSoC(tm.Metric):
     """

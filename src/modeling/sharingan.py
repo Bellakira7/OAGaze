@@ -57,9 +57,143 @@ from torchvision.transforms.functional import to_pil_image
 from DINO.datasets import transforms as DINO_T
 from PIL import Image, ImageDraw, ImageFont
 TERM_COLOR = "cyan"
+import json
 
+with open("/home/kong/ylq/sharingan/goo_name.json", "r") as f:
+    CLASS_MAP = json.load(f)
 IMG_MEAN = [0.44232, 0.40506, 0.36457]
 IMG_STD = [0.28674, 0.27776, 0.27995]
+
+import os
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image, ImageDraw, ImageFont
+
+def viz_batch(
+    batch,
+    gaze_heatmap_pred,   # [B, Hh, Wh] 或 [B, K, Hh, Wh]（会取最后一人）
+    bbox_pred,           # [B, 4] 或 [B, >=6] (前四维是 xyxy，归一化到[0,1])
+    gaze_pt_pred,        # [B, 2] 归一化坐标（本版本不再使用，但保留形参以不改动外部调用）
+    out_dir="./viz_test",
+    alpha=0.6,           # 热图透明度(0~1)
+    cmap="jet"           # 伪彩色: 'jet' / 'turbo' / ...
+):
+    os.makedirs(out_dir, exist_ok=True)
+    B = len(batch["image"])
+
+    for i in range(B):
+        # === 1) 原图尺寸 ===
+        if "img_size" in batch and batch["img_size"] is not None:
+            Worig, Horig = [int(x) for x in batch["img_size"][i].tolist()]
+        elif "meta" in batch and isinstance(batch["meta"][i], dict) and "orig_size" in batch["meta"][i]:
+            Worig, Horig = map(int, batch["meta"][i]["orig_size"])
+        else:
+            # 输入张量尺寸 [C, H, W]
+            _, Horig, Worig = batch["image"][i].shape
+
+        # === 2) 反归一化原图 ===
+        img = batch["image"][i].detach().cpu()
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+        std  = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+        img = (img * std + mean).clamp(0, 1)
+        img = (img * 255).byte().permute(1, 2, 0).numpy()
+        img_pil = Image.fromarray(img).resize((Worig, Horig), Image.BILINEAR).convert("RGBA")
+
+        # === 3) 热图 -> 原始分辨率，并做伪彩色叠加 ===
+        hm = gaze_heatmap_pred[i]
+        if hm.ndim == 3:  # [K, Hh, Wh] 的情况，取最后一人
+            hm = hm[-1]
+        hm = F.interpolate(
+            hm.unsqueeze(0).unsqueeze(0),
+            size=(Horig, Worig),
+            mode="bilinear",
+            align_corners=False
+        )[0, 0]
+        hm = (hm - hm.min()) / (hm.max() - hm.min() + 1e-6)
+        hm_np = hm.detach().cpu().numpy()
+        hm_u8 = (hm_np * 255).astype(np.uint8)
+
+        try:
+            cm = getattr(cv2, f"COLORMAP_{cmap.upper()}")
+        except Exception:
+            cm = cv2.COLORMAP_JET
+        color_bgr = cv2.applyColorMap(hm_u8, cm)
+        color_rgba = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2RGBA)
+        color_rgba[..., 3] = (hm_np * 255 * alpha).astype(np.uint8)  # 透明度随热度变化
+
+        heat_rgba = Image.fromarray(color_rgba, "RGBA")
+        overlay = Image.alpha_composite(img_pil, heat_rgba).convert("RGBA")
+        draw = ImageDraw.Draw(overlay)
+
+        # === 4) 画预测框 ===
+        bb = bbox_pred[i]['bbox'].detach().cpu()
+        box = select_gaze_target_bbox(hm, bb, topk=1, bbox_format='cxcywh', normalized=True)
+        # 若包含 score/class 等额外维度，取前四维
+        # cx, cy, w, h → xyxy
+        x1 = box[0]['bbox'][0]
+        x2 = box[0]['bbox'][2]
+        y1 = box[0]['bbox'][1]
+        y2 = box[0]['bbox'][3]
+        # 注意：按你的原逻辑保留了下面这行的再次放缩（不改动原有逻辑）
+        draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 0, 255), width=3)
+        # draw.text((x1 + 3, y1 + 3), "pred", fill=(255, 0, 0, 255))
+
+        # === 5) 画 GT 框 ===
+        gt_box = batch["gaze_bbox"][i].detach().cpu()
+        if gt_box.ndim > 1:
+            gt_box = gt_box[0]
+        gx1, gy1, gx2, gy2 = gt_box[:4].tolist()
+        gx1 *= Worig; gx2 *= Worig; gy1 *= Horig; gy2 *= Horig
+        # draw.rectangle([gx1, gy1, gx2, gy2], outline=(0, 255, 0, 255), width=3)
+        # draw.text((gx1 + 3, gy1 + 3), "gt", fill=(0, 255, 0, 255))
+
+        # === （删除）6) mSoC 计算与标注 ===
+        # 已按要求移除
+
+        # === （删除）7) 画视点 ===
+        # 已按要求移除
+
+        # === 8) 保存 Pred 热图叠加结果 ===
+        name = os.path.splitext(os.path.basename(batch["path"][i]))[0] if "path" in batch else f"test_{i}"
+        overlay.convert("RGB").save(os.path.join(out_dir, f"{name}_overlay.jpg"))
+
+        # === 9) 额外：保存 GT 热图叠加图（新增逻辑） ===
+        if "gaze_heatmap" in batch and batch["gaze_heatmap"] is not None:
+            hm_gt = batch["gaze_heatmap"][i]
+            if hm_gt.ndim == 3:   # 若为 [K, Hh, Wh]，同样取最后一人
+                hm_gt = hm_gt[-1]
+            hm_gt = F.interpolate(
+                hm_gt.unsqueeze(0).unsqueeze(0),
+                size=(Horig, Worig),
+                mode="bilinear",
+                align_corners=False
+            )[0, 0]
+            hm_gt = (hm_gt - hm_gt.min()) / (hm_gt.max() - hm_gt.min() + 1e-6)
+            hm_gt_np = hm_gt.detach().cpu().numpy()
+            hm_gt_u8 = (hm_gt_np * 255).astype(np.uint8)
+
+            try:
+                cm_gt = getattr(cv2, f"COLORMAP_{cmap.upper()}")
+            except Exception:
+                cm_gt = cv2.COLORMAP_JET
+            color_bgr_gt = cv2.applyColorMap(hm_gt_u8, cm_gt)
+            color_rgba_gt = cv2.cvtColor(color_bgr_gt, cv2.COLOR_BGR2RGBA)
+            color_rgba_gt[..., 3] = (hm_gt_np * 255 * alpha).astype(np.uint8)
+
+            heat_rgba_gt = Image.fromarray(color_rgba_gt, "RGBA")
+            overlay_gt = Image.alpha_composite(img_pil, heat_rgba_gt).convert("RGBA")
+
+            # 为了对齐显示，也把 pred/gt 框画到 GT 叠加图上（不改变其它逻辑）
+            draw_gt = ImageDraw.Draw(overlay_gt)
+            # draw_gt.rectangle([x1, y1, x2, y2], outline=(255, 0, 0, 255), width=3)
+            # draw_gt.text((x1 + 3, y1 + 3), "pred", fill=(255, 0, 0, 255))
+            draw_gt.rectangle([gx1, gy1, gx2, gy2], outline=(0, 255, 0, 255), width=3)
+            # draw_gt.text((gx1 + 3, gy1 + 3), "gt", fill=(0, 255, 0, 255))
+
+            overlay_gt.convert("RGB").save(os.path.join(out_dir, f"{name}_gt_overlay.jpg"))
+
 
 class NestedTensor:
     def __init__(self, tensors, mask=None):
@@ -78,65 +212,132 @@ def box_cxcywh_to_xyxy(x):
          (x_c + 0.5 * w), (y_c + 0.5 * h)]
     return torch.stack(b, dim=-1)
 
-def select_gaze_target_bbox(heatmap, candidate_bboxes, topk=1):
+def select_gaze_target_bbox(
+    heatmap,
+    candidate_bboxes,
+    topk=1,
+    scores=None,
+    bbox_format: str = "xyxy",   # "xyxy" or "cxcywh"
+    normalized: bool = False,    # True 表示输入坐标是归一化到[0,1]
+    criterion: str = "max",      # "max" 按框内最大热力值排序；"mean" 按框内平均热力值排序
+):
     """
-    从候选框中选出包含“最大热力值像素”的框。
-    若多个候选框同时包含该像素，则按各自的平均热力值排序取前 topk；
-    若无候选框包含该像素，回退为按平均热力值排序。
-    返回: [{"bbox": [...], "mean_energy": float}, ...]
+    从候选框中选出热力最“相关”的框。
+
+    参数
+    ----
+    heatmap:        (H, W) 或 (1,H,W) 的张量/ndarray
+    candidate_bboxes:[N,4] 的张量/ndarray/列表；格式由 bbox_format 指定
+    topk:           取前多少个
+    scores:         [N] 的张量/ndarray/列表（可选），用于同分时按置信度二次排序（降序）
+    bbox_format:    "xyxy" 或 "cxcywh"
+    normalized:     True 则 boxes 是归一化到 [0,1] 的
+    criterion:      "max" 使用每个框内的最大热力值；"mean" 使用每个框内的平均热力值
+
+    返回
+    ----
+    List[{"bbox": [x1,y1,x2,y2], "mean_energy": float, "max_energy": float, "index": int}]
+    其中 bbox 为**热图像素坐标系**下的 xyxy。
     """
     import numpy as np
     import torch
 
-    # to numpy 2D
+    # --- heatmap -> numpy (H, W) ---
     if isinstance(heatmap, torch.Tensor):
         heatmap = heatmap.detach().cpu().numpy()
     if heatmap.ndim == 3:
-        heatmap = np.squeeze(heatmap)  # 兼容 (1,H,W)
-    if isinstance(candidate_bboxes, torch.Tensor):
-        candidate_bboxes = candidate_bboxes.detach().cpu().numpy()
-
+        heatmap = np.squeeze(heatmap)
+    assert heatmap.ndim == 2, "heatmap must be 2D"
     H, W = heatmap.shape
-    # 全局最大值的位置 (y*, x*)
-    flat_idx = np.argmax(heatmap)
-    y_star, x_star = np.unravel_index(flat_idx, heatmap.shape)
 
-    scored = []
-    contain_flags = []
+    # --- boxes & scores -> numpy ---
+    boxes = candidate_bboxes
+    if isinstance(boxes, torch.Tensor):
+        boxes = boxes.detach().cpu().numpy()
+    boxes = np.asarray(boxes, dtype=np.float32)
+    if boxes.ndim == 1:
+        boxes = boxes[None, :]
 
-    for box in candidate_bboxes:
-        x1, y1, x2, y2 = [int(v) for v in box]
-
-        # 裁剪到 heatmap 边界
-        x1 = max(0, min(W - 1, x1))
-        x2 = max(0, min(W - 1, x2))
-        y1 = max(0, min(H - 1, y1))
-        y2 = max(0, min(H - 1, y2))
-
-        # 保证非空（若上界<=下界，直接跳过或给 0 分）
-        if x2 <= x1 or y2 <= y1:
-            mean_energy = 0.0
-            contains_peak = False
-        else:
-            region = heatmap[y1:y2, x1:x2]  # 注意切片为半开区间，右边界不含
-            mean_energy = float(region.mean()) if region.size > 0 else 0.0
-            # 覆盖判定：用闭区间更稳妥，避免边界取整误差
-            contains_peak = (x1 <= x_star <= x2) and (y1 <= y_star <= y2)
-
-        scored.append((mean_energy, box))
-        contain_flags.append(contains_peak)
-
-    # 优先选覆盖峰值的框；若没有则退回平均热力值排序
-    idxs_all = list(range(len(scored)))
-    idxs_peak = [i for i in idxs_all if contain_flags[i]]
-    if idxs_peak:
-        idxs_sorted = sorted(idxs_peak, key=lambda i: scored[i][0], reverse=True)
+    if scores is not None:
+        if isinstance(scores, torch.Tensor):
+            scores = scores.detach().cpu().numpy()
+        scores = np.asarray(scores, dtype=np.float32)
+        assert scores.shape[0] == boxes.shape[0], "scores length must match boxes"
     else:
-        idxs_sorted = sorted(idxs_all, key=lambda i: scored[i][0], reverse=True)
+        # 用 -inf 作为占位，便于统一写排序键（无 scores 时等价于不看该维度）
+        scores = np.full((boxes.shape[0],), -np.inf, dtype=np.float32)
 
-    idxs_keep = idxs_sorted[:topk]
-    selected = [{"bbox": candidate_bboxes[i].tolist(), "mean_energy": scored[i][0]} for i in idxs_keep]
-    return selected
+    # --- 统一转换到热图像素坐标系下的 xyxy ---
+    fmt = bbox_format.lower()
+    if fmt not in ("xyxy", "cxcywh"):
+        raise ValueError("bbox_format must be 'xyxy' or 'cxcywh'")
+
+    if fmt == "cxcywh":
+        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        if normalized:
+            cx = cx * W; w = w * W
+            cy = cy * H; h = h * H
+        x1 = cx - w / 2.0
+        y1 = cy - h / 2.0
+        x2 = cx + w / 2.0
+        y2 = cy + h / 2.0
+    else:  # "xyxy"
+        x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        if normalized:
+            x1 = x1 * W; x2 = x2 * W
+            y1 = y1 * H; y2 = y2 * H
+
+    boxes_xyxy = np.stack([x1, y1, x2, y2], axis=1)
+
+    # --- 逐框统计 mean/max 热力 ---
+    stats = []  # (key_value, score, mean_energy, max_energy, [x1,y1,x2,y2], idx)
+    for i, box in enumerate(boxes_xyxy):
+        x1i, y1i, x2i, y2i = box.tolist()
+
+        # 裁剪到图像范围
+        x1i = max(0, min(W - 1, x1i))
+        x2i = max(0, min(W - 1, x2i))
+        y1i = max(0, min(H - 1, y1i))
+        y2i = max(0, min(H - 1, y2i))
+
+        if x2i <= x1i or y2i <= y1i:
+            mean_energy = 0.0
+            max_energy = 0.0
+        else:
+            xi1, yi1 = int(np.floor(x1i)), int(np.floor(y1i))
+            xi2, yi2 = int(np.ceil(x2i)),  int(np.ceil(y2i))
+            xi1 = max(0, min(W, xi1)); xi2 = max(0, min(W, xi2))
+            yi1 = max(0, min(H, yi1)); yi2 = max(0, min(H, yi2))
+
+            region = heatmap[yi1:yi2, xi1:xi2]
+            if region.size > 0:
+                mean_energy = float(region.mean())
+                max_energy  = float(region.max())
+            else:
+                mean_energy = 0.0
+                max_energy  = 0.0
+
+        key_val = max_energy if criterion.lower() == "max" else mean_energy
+        stats.append((key_val, float(scores[i]), mean_energy, max_energy, [x1i, y1i, x2i, y2i], i))
+
+    # --- 排序（主键：criterion，次键：scores）---
+    stats.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    keep = stats[:topk]
+
+    out = [
+        {
+            "bbox":        np.asarray(t[4], dtype=np.float32),
+            "mean_energy": float(t[2]),
+            "max_energy":  float(t[3]),
+            "index":       int(t[5]),
+        }
+        for t in keep
+    ]
+    return out
+
+
+
+
 # def select_gaze_target_bbox(heatmap, candidate_bboxes, topk=1):
     # """
     # 从候选框中选出平均热力值最高的目标框。
@@ -224,14 +425,14 @@ class SharinganModule(pl.LightningModule):
                 "val_auc": GOOAUC(),
                 "val_ap": tm.AveragePrecision(task="binary"),
                 # "val_msoc": mSoC(thresholds=[0.5, 0.75]),
-                "val_msoc": wUoC(thresholds=[0.5, 0.75]),
+                "val_wuoc": wUoC(),
                 "val_map":  MeanAveragePrecision(box_format="xyxy", iou_type="bbox"),
 
                 "test_ap": tm.AveragePrecision(task="binary"),
                 "test_auc": GFTestAUC() if self.dataset == "gazefollow" else GOOAUC(),
                 "test_dist": GFTestDistance() if self.dataset == "gazefollow"else Distance(),
                 # "test_msoc": mSoC(thresholds=[0.5, 0.75]),
-                "test_msoc": wUoC(thresholds=[0.5, 0.75]),
+                "test_wuoc": wUoC(),
                 "test_map": MeanAveragePrecision(box_format="xyxy", iou_type="bbox"),
             }
         )
@@ -532,7 +733,7 @@ class SharinganModule(pl.LightningModule):
             for name, p in dino.named_parameters():
                 # if name.startswith("backbone"):
                 p.requires_grad = False
-            print(colored("Froze DINO backbone; decoder/head will train.", "cyan"))
+            print(colored("Froze DINO.", "cyan"))
 
         return dino, criterion, postprocessors
 
@@ -545,7 +746,7 @@ class SharinganModule(pl.LightningModule):
                     for name, value in model_ckpt["state_dict"].items()
                 ]
             )
-            self.model.load_state_dict(model_weights, strict=True)
+            self.model.load_state_dict(model_weights, strict=False)
             print(
                 colored(
                     f"Successfully loaded pre-trained weights for the entire model from {self.model_weights}.",
@@ -887,7 +1088,7 @@ class SharinganModule(pl.LightningModule):
         self.metrics["val_auc"].update(gaze_heatmap_pred, batch["gaze_pt"], batch["inout"])
         self.metrics["val_dist"].update(gaze_pt_pred, batch["gaze_pt"], batch["inout"])
         self.metrics["val_ap"].update(inout_pred.sigmoid(), batch["inout"].long())
-        self.metrics["val_msoc"].update(bbox_pred, batch["gaze_bbox"])
+        # self.metrics["val_msoc"].update(bbox_pred, batch["gaze_bbox"])
 
         if self.dino is not None:
             outputs = od_pred
@@ -903,18 +1104,18 @@ class SharinganModule(pl.LightningModule):
         self.log("loss/val/bce", logs["bce_loss"], batch_size=n, prog_bar=False, on_step=False, on_epoch=True)
         self.log("loss/val", logs["total_loss"], batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
 
-        msoc_vals = self.metrics["val_msoc"].compute()  # 返回一个 dict
+        # msoc_vals = self.metrics["val_msoc"].compute()  # 返回一个 dict
 
-        # 记录平均 mSoC
-        self.log("metric/val/msoc", msoc_vals["mSoC"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
+        # # 记录平均 mSoC
+        # self.log("metric/val/msoc", msoc_vals["mSoC"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
 
-        # 记录阈值指标
-        if "mSoC@50" in msoc_vals:
-            self.log("metric/val/msoc50", msoc_vals["mSoC@50"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
-        if "mSoC@75" in msoc_vals:
-            self.log("metric/val/msoc75", msoc_vals["mSoC@75"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
-        if "mSoC@95" in msoc_vals:
-            self.log("metric/val/msoc95", msoc_vals["mSoC@95"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
+        # # 记录阈值指标
+        # if "mSoC@50" in msoc_vals:
+        #     self.log("metric/val/msoc50", msoc_vals["mSoC@50"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
+        # if "mSoC@75" in msoc_vals:
+        #     self.log("metric/val/msoc75", msoc_vals["mSoC@75"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
+        # if "mSoC@95" in msoc_vals:
+        #     self.log("metric/val/msoc95", msoc_vals["mSoC@95"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
 
         # Logging metrics
         self.log("metric/val/auc", self.metrics["val_auc"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
@@ -948,17 +1149,26 @@ class SharinganModule(pl.LightningModule):
 
 
     def test_step(self, batch, batch_idx):
+        import os
+
+        paths = batch["path"]
+
+        # ✅ 仅保存前125张（0.png ~ 124.png）
+        valid_names = {f"{i}.png" for i in range(125)}
+        msoc_mask = [p in valid_names for p in paths]
+        has_msoc = any(msoc_mask)
+
         n = len(batch["image"])
         ni = int(batch["inout"].sum().item())
 
-        # Forward pass (heatmap)
-        gaze_vec_pred, gaze_heatmap_pred, inout_pred, od_pred, bbox_pred = self(batch)  # (b, n, 2), (b, n, h, w), (b, n, 1)
-        # Retrieve the target annotated person (last person)
-        gaze_vec_pred = gaze_vec_pred[:, -1, :]  # (b, n, 2) >> (b, 2)
-        inout_pred = inout_pred[:, -1, :].squeeze(1)  # (b, n, 1) >> (b, 1) >> (b,)
-        gaze_heatmap_pred = gaze_heatmap_pred[:, -1, ...]  # (b, n, 64, 64) >> (b, 64, 64)
-        gaze_pt_pred = spatial_argmax2d(gaze_heatmap_pred, normalize=True)  # (b, 2)
+        # === 模型前向推理 ===
+        gaze_vec_pred, gaze_heatmap_pred, inout_pred, od_pred, bbox_pred = self(batch)
+        gaze_vec_pred = gaze_vec_pred[:, -1, :]
+        inout_pred = inout_pred[:, -1, :].squeeze(1)
+        gaze_heatmap_pred = gaze_heatmap_pred[:, -1, ...]
+        gaze_pt_pred = spatial_argmax2d(gaze_heatmap_pred, normalize=True)
 
+        # === 检测任务部分 ===
         if self.dino is not None:
             outputs = od_pred
             orig_target_sizes = torch.stack([t["orig_size"] for t in batch["target"]], dim=0)
@@ -966,30 +1176,86 @@ class SharinganModule(pl.LightningModule):
             gt_for_map = self._format_targets_for_map(batch["target"])
             self.metrics["test_map"].update(results, gt_for_map)
 
+        # === 常规指标 ===
         if self.dataset == "gazefollow":
-            # Update metrics
             self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_pt"])
             test_dist_to_avg, test_avg_dist, test_min_dist = self.metrics["test_dist"](gaze_pt_pred, batch["gaze_pt"])
 
-            # Log metrics
             self.log("metric/test/auc", self.metrics["test_auc"], batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
             self.log("metric/test/dist_to_avg", test_dist_to_avg, batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
             self.log("metric/test/avg_dist", test_avg_dist, batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
             self.log("metric/test/min_dist", test_min_dist, batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
         else:
-            # Update metrics
-            # self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_heatmap"], batch["inout"])
             self.metrics["test_auc"].update(gaze_heatmap_pred, batch["gaze_pt"], batch["inout"])
             self.metrics["test_dist"].update(gaze_pt_pred, batch["gaze_pt"], batch["inout"])
             self.metrics["test_ap"].update(inout_pred.sigmoid(), batch["inout"].long())
-            self.metrics["test_msoc"].update(bbox_pred, batch["gaze_bbox"])
-            # Log metrics
+
             self.log("metric/test/auc", self.metrics["test_auc"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
             self.log("metric/test/dist", self.metrics["test_dist"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
             self.log("metric/test/ap", self.metrics["test_ap"], batch_size=n, prog_bar=True, on_step=False, on_epoch=True)
-            self.log("metric/test/msoc", self.metrics["test_msoc"], batch_size=ni, prog_bar=True, on_step=False, on_epoch=True)
 
-        # Build output dict
+        # === ✅ 保存 Synth Ground Truth 与 Detection ===
+        # === ✅ 保存目标检测结果 ===
+        if has_msoc:
+            save_root = "./map_out"
+            gt_dir = os.path.join(save_root, "ground-truth-synth")
+            dr_dir = os.path.join(save_root, "detection-synth-results")
+            os.makedirs(gt_dir, exist_ok=True)
+            os.makedirs(dr_dir, exist_ok=True)
+
+            # 加载类别映射
+            with open("/home/kong/ylq/sharingan/goo_name.json", "r") as f:
+                CLASS_MAP = json.load(f)
+
+            # 遍历 batch 中的每张图
+            for i, path in enumerate(paths):
+                fname = os.path.basename(path)
+                if fname not in valid_names:
+                    continue
+                base = os.path.splitext(fname)[0]
+
+                # === 获取原始图像尺寸 ===
+                # 格式为 (H, W)，取自 batch["target"][i]["orig_size"]
+                orig_h, orig_w = batch["target"][i]["orig_size"].tolist()
+
+                # === 保存 Ground Truth ===
+                gt_file = os.path.join(gt_dir, f"{base}.txt")
+                gt_boxes = batch["target"][i]["boxes"].detach().cpu().numpy()   # [N,4] (cx,cy,w,h)
+                gt_labels = batch["target"][i]["labels"].detach().cpu().numpy()
+
+                # 转 xyxy + 映射回原图尺寸
+                gt_boxes_xyxy = gt_boxes.copy()
+                gt_boxes_xyxy[:, 0] = (gt_boxes[:, 0] - gt_boxes[:, 2] / 2) * orig_w  # x1
+                gt_boxes_xyxy[:, 1] = (gt_boxes[:, 1] - gt_boxes[:, 3] / 2) * orig_h  # y1
+                gt_boxes_xyxy[:, 2] = (gt_boxes[:, 0] + gt_boxes[:, 2] / 2) * orig_w  # x2
+                gt_boxes_xyxy[:, 3] = (gt_boxes[:, 1] + gt_boxes[:, 3] / 2) * orig_h  # y2
+
+                with open(gt_file, "w") as f:
+                    for box, label_id in zip(gt_boxes_xyxy, gt_labels):
+                        cls_name = CLASS_MAP.get(str(int(label_id)), "unknown")
+                        left, top, right, bottom = box
+                        f.write(f"{cls_name} {left:.2f} {top:.2f} {right:.2f} {bottom:.2f}\n")
+
+                # === 保存 Detection Results ===
+                pred_file = os.path.join(dr_dir, f"{base}.txt")
+                pred_boxes = bbox_pred[0]["bbox"].detach().cpu().numpy()  # [N,4] cxcywh
+                scores = bbox_pred[0]["score"].detach().cpu().numpy()
+                labels = bbox_pred[0]["class"].detach().cpu().numpy()
+
+                # 转 xyxy + 映射回原图尺寸
+                pred_boxes_xyxy = pred_boxes.copy()
+                pred_boxes_xyxy[:, 0] = (pred_boxes[:, 0] - pred_boxes[:, 2] / 2) * orig_w  # x1
+                pred_boxes_xyxy[:, 1] = (pred_boxes[:, 1] - pred_boxes[:, 3] / 2) * orig_h  # y1
+                pred_boxes_xyxy[:, 2] = (pred_boxes[:, 0] + pred_boxes[:, 2] / 2) * orig_w  # x2
+                pred_boxes_xyxy[:, 3] = (pred_boxes[:, 1] + pred_boxes[:, 3] / 2) * orig_h  # y2
+
+                with open(pred_file, "w") as f:
+                    for (left, top, right, bottom), conf, label_id in zip(pred_boxes_xyxy, scores, labels):
+                        cls_name = CLASS_MAP.get(str(int(label_id)), "unknown")
+                        f.write(f"{cls_name} {conf:.4f} {left:.2f} {top:.2f} {right:.2f} {bottom:.2f}\n")
+
+
+        # === 输出结果（供 Lightning 汇总） ===
         step_output = {
             "gp_pred": gaze_pt_pred,
             "inout_pred": inout_pred,
@@ -1000,185 +1266,46 @@ class SharinganModule(pl.LightningModule):
         }
 
         #vis
-        # import os
-        # from PIL import Image, ImageDraw
-        # import torch.nn.functional as F
-        # os.makedirs("./viz_test_debug", exist_ok=True)
 
-        # b = len(batch["image"])
-        # for i in range(b):
-        #     # === 1️⃣ 获取原始尺寸 ===
-        #     if "img_size" in batch:
-        #         Worig, Horig = batch["img_size"][i].tolist()
-        #     elif "meta" in batch and "orig_size" in batch["meta"][i]:
-        #         Worig, Horig = batch["meta"][i]["orig_size"]
-        #     else:
-        #         # fallback: 当前输入尺寸
-        #         _, Worig, Horig = batch["image"][i].shape
+        # 用法（在 test_step 里）：
+        viz_batch(batch, gaze_heatmap_pred, bbox_pred, gaze_pt_pred)
 
-        #     # === 2️⃣ 反归一化原图 ===
-        #     img = batch["image"][i].detach().cpu()
-        #     mean = torch.tensor([0.485, 0.456, 0.406]).view(-1,1,1)
-        #     std  = torch.tensor([0.229, 0.224, 0.225]).view(-1,1,1)
-        #     img = (img * std + mean).clamp(0,1)
-        #     img = (img * 255).byte().permute(1,2,0).numpy()
-        #     img_pil = Image.fromarray(img).resize((Worig, Horig), Image.BILINEAR)
-
-        #     # === 3️⃣ 热图插值到原始分辨率 ===
-        #     hm = gaze_heatmap_pred[i].detach().cpu()   # [Hh, Wh]
-        #     hm = F.interpolate(
-        #         hm.unsqueeze(0).unsqueeze(0),
-        #         size=(Horig, Worig),
-        #         mode="bilinear",
-        #         align_corners=False
-        #     )[0, 0]
-        #     hm = (hm - hm.min()) / (hm.max() - hm.min() + 1e-6)
-        #     hm_u8 = (hm * 255).byte().numpy()
-        #     hm_pil = Image.fromarray(hm_u8, mode="L").convert("RGBA")
-
-        #     # 红色热图叠加层
-        #     r = hm_pil.split()[0]
-        #     zeros = Image.new("L", (Worig, Horig), 0)
-        #     heat_rgba = Image.merge("RGBA", (r, zeros, zeros, r))
-        #     img_overlay = Image.alpha_composite(img_pil.convert("RGBA"), heat_rgba).convert("RGB")
-
-        #     draw = ImageDraw.Draw(img_overlay)
-
-        #     # === 4️⃣ 映射预测框到原始分辨率 ===
-        #     bbox = bbox_pred[i].detach().cpu()
-        #     if bbox.ndim == 1:
-        #         bbox = bbox.unsqueeze(0)
-        #     pred_boxes_px = []
-        #     for bb in bbox:
-        #         x1, y1, x2, y2 = (bb * torch.tensor([Worig, Horig, Worig, Horig])).tolist()
-        #         pred_boxes_px.append([x1, y1, x2, y2])
-        #         draw.rectangle([x1, y1, x2, y2], outline=(255, 0, 0), width=3)
-        #         draw.text((x1 + 3, y1 + 3), "pred", fill=(255, 0, 0))
-
-        #     # === 5️⃣ GT 框映射 ===
-        #     gt_box = batch["gaze_bbox"][i].detach().cpu()
-        #     if gt_box.ndim == 1:
-        #         gt_box = gt_box.unsqueeze(0)
-        #     gt_boxes_px = []
-        #     for bb in gt_box:
-        #         x1, y1, x2, y2 = (bb * torch.tensor([Worig, Horig, Worig, Horig])).tolist()
-        #         gt_boxes_px.append([x1, y1, x2, y2])
-        #         draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 0), width=3)
-        #         draw.text((x1 + 3, y1 + 3), "gt", fill=(0, 255, 0))
-
-        #     def _area(b):  # b: [4]
-        #         b = torch.tensor(b, dtype=torch.float32)
-        #         return torch.clamp(b[2]-b[0], min=0) * torch.clamp(b[3]-b[1], min=0)
-
-        #     def _union(b1, b2):
-        #         b1 = torch.tensor(b1, dtype=torch.float32); b2 = torch.tensor(b2, dtype=torch.float32)
-        #         inter_x1 = torch.max(b1[0], b2[0]); inter_y1 = torch.max(b1[1], b2[1])
-        #         inter_x2 = torch.min(b1[2], b2[2]); inter_y2 = torch.min(b1[3], b2[3])
-        #         inter = torch.clamp(inter_x2 - inter_x1, min=0) * torch.clamp(inter_y2 - inter_y1, min=0)
-        #         return _area(b1) + _area(b2) - inter, inter
-
-        #     def _closure(b1, b2):
-        #         b1 = torch.tensor(b1, dtype=torch.float32); b2 = torch.tensor(b2, dtype=torch.float32)
-        #         x1 = torch.min(b1[0], b2[0]); y1 = torch.min(b1[1], b2[1])
-        #         x2 = torch.max(b1[2], b2[2]); y2 = torch.max(b1[3], b2[3])
-        #         return torch.clamp(x2 - x1, min=0) * torch.clamp(y2 - y1, min=0)
-
-        #     # 你的模型每张图通常只给一个 pred/gt；如有多个，这里取第一个进行标注
-        #     if len(pred_boxes_px) and len(gt_boxes_px):
-        #         pb, gb = pred_boxes_px[0], gt_boxes_px[0]
-        #         union_area, inter_area = _union(pb, gb)
-        #         if inter_area > 0:  # 无交集则本图不计
-        #             a = _closure(pb, gb).clamp(min=1e-6)
-        #             p = _area(pb); g = _area(gb)
-        #             msoc_val = torch.min(p/a, g/a) * (union_area/a)
-        #             msoc_text = f"mSoC: {float(msoc_val):.3f}"
-        #         else:
-        #             msoc_text = "mSoC: N/A (no overlap)"
-
-        #         # 画一个底色条，防止文字被图像淹没
-        #         text_pos = (10, 10)
-        #         pad = 4
-        #         try:
-        #             from PIL import ImageFont
-        #             font = ImageFont.load_default()
-        #             tw, th = draw.textbbox((0,0), msoc_text, font=font)[2:]
-        #         except Exception:
-        #             font = None
-        #             tw, th = draw.textlength(msoc_text), 14
-        #         bg = Image.new("RGBA", (int(tw)+2*pad, int(th)+2*pad), (0,0,0,120))
-        #         img_overlay.paste(bg, text_pos, bg)
-        #         draw.text((text_pos[0]+pad, text_pos[1]+pad), msoc_text, fill=(255,255,0), font=font)
-
-        #     def _to_px_xy(xy):
-        #         """支持 [0,1] 归一化 or 像素坐标；返回像素坐标并裁剪到图内。"""
-        #         x, y = float(xy[0]), float(xy[1])
-        #         if 0.0 <= x <= 1.001 and 0.0 <= y <= 1.001:  # 归一化坐标
-        #             x *= (Worig - 1); y *= (Horig - 1)
-        #         x = max(0, min(Worig - 1, x))
-        #         y = max(0, min(Horig - 1, y))
-        #         return x, y
-
-        #     def _draw_point(draw, x, y, color=(0,255,255), r=5, label=None):
-        #         draw.ellipse([(x - r, y - r), (x + r, y + r)], outline=color, width=3)
-        #         if label:
-        #             draw.text((x + r + 2, y - r), label, fill=color)
-
-        #     # 预测视点（gaze_pt_pred[i] 由 spatial_argmax2d(normalize=True) 得到，通常是归一化坐标）
-        #     px, py = _to_px_xy(gaze_pt_pred[i].detach().cpu().tolist())
-        #     _draw_point(draw, px, py, color=(0, 255, 255), r=5, label="pred gp")  # 青色
-
-        #     # GT 视点（可能是单个 [2]，也可能是多个 [K,2]；Gazefollow 中无效点常为 -1）
-        #     gt_pts = batch["gaze_pt"][i].detach().cpu()
-        #     if gt_pts.ndim == 1:
-        #         gt_pts = gt_pts.unsqueeze(0)
-        #     for p in gt_pts:
-        #         if p.numel() < 2: 
-        #             continue
-        #         if p[0].item() < 0 or p[1].item() < 0:  # 跳过无效点
-        #             continue
-        #         gx, gy = _to_px_xy(p.tolist())
-        #         _draw_point(draw, gx, gy, color=(255, 255, 0), r=5, label="gt gp")  # 黄色
-
-        #     # === 6️⃣ 保存结果 ===
-        #     name = os.path.splitext(os.path.basename(batch["path"][i]))[0] if "path" in batch else f"test_{batch_idx}_{i}"
-        #     out_path = f"./viz_test_debug/{name}_origres.jpg"
-        #     img_overlay.save(out_path)
 
         self.test_step_outputs.append(step_output)
 
     def load_state_dict(self, state_dict, strict: bool = True):
         """
-        恢复权重时忽略 dino.*，只加载 Sharingan 与其余模块的参数。
-        避免 ckpt 覆盖 _init_dino() 已按自己 ckpt 加载好的 DINO。
+        加载模型参数时：
+        - 忽略所有 dino.* 参数（不覆盖已初始化的 DINO 模块）
+        - 自动跳过不匹配的键（不会报错，只打印信息）
         """
         # 1) 过滤掉 dino.* 键
         filtered = {k: v for k, v in state_dict.items() if not k.startswith("dino.")}
 
-        # 2) 非严格加载，拿到不兼容键信息
+        # 2) 尝试宽松加载：忽略 missing/unexpected keys
         incompatible = super().load_state_dict(filtered, strict=False)
 
-        # 3) 如果你仍然希望对“非 dino 的缺失键”保持严格，可以在 strict=True 时抛错
-        real_missing = [k for k in incompatible.missing_keys if not k.startswith("dino.")]
-        if strict and len(real_missing) > 0:
-            raise RuntimeError(
-                f"Missing non-dino keys when loading state_dict: {real_missing[:10]} "
-                f"({'+' if len(real_missing)>10 else ''}{len(real_missing)} total)"
-            )
-
-        # 记录一下被忽略/缺失的 dino 键（可选）
+        # 3) 打印提示信息
         dropped_dino = [k for k in state_dict.keys() if k.startswith("dino.")]
         if dropped_dino:
-            print(f"[load_state_dict] ignored {len(dropped_dino)} dino.* keys from checkpoint; "
-                f"DINO weights stay as initialized in _init_dino().")
+            print(f"[load_state_dict] Ignored {len(dropped_dino)} dino.* keys from checkpoint.")
 
+        if incompatible.missing_keys:
+            print(f"[load_state_dict] ⚠️ Missing keys: {len(incompatible.missing_keys)} (ignored)")
+        if incompatible.unexpected_keys:
+            print(f"[load_state_dict] ⚠️ Unexpected keys: {len(incompatible.unexpected_keys)} (ignored)")
+
+        print("[load_state_dict] ✅ Model weights loaded with flexible matching.")
         return incompatible
 
 
 
-    def on_test_epoch_end(self):
-        tests = self.metrics["test_msoc"].compute_thresholded()
-        self.log("metric/test/msoc@0.50", tests["msoc@0.50"], prog_bar=True)
-        self.log("metric/test/msoc@0.75", tests["msoc@0.75"], prog_bar=True)
+
+    # def on_test_epoch_end(self):
+    #     tests = self.metrics["test_wuoc"].compute()
+    #     self.log("metric/test/wuoc@0.50", tests["wuoc@0.50"], prog_bar=True)
+    #     self.log("metric/test/wuoc@0.75", tests["wuoc@0.75"], prog_bar=True)
+    #     self.log("metric/test/wuoc@0.95", tests["wuoc@0.95"], prog_bar=True)
         # Save test predictions
         # stats = self.metrics["test_map"].compute()  # dict: map, map_50, map_75, mar_1, mar_10, mar_100, ...
 
@@ -1554,113 +1681,79 @@ class Sharingan(nn.Module):
         inout = inout.view(b, n, -1)  # (b, n, 1)
         boxes = self.dino_det_out["pred_boxes"]  # [B, Q, 4]
         # boxes = x['target'][0]['boxes'].unsqueeze(0)
+        dino_out = self.dino_det_out
+        boxes = dino_out["pred_boxes"]       # [B, Q, 4]
+        logits = dino_out["pred_logits"]     # [B, Q, num_classes]
+        prob = logits.sigmoid()                  # [Q, num_classes]
+        prob_no_bg = prob[:,:,:-1]
+        scores, classes = prob_no_bg.max(dim=-1)    # [Q], [Q]
+
+        score_thresh = 0.5
+        topk = 100
+
+        keep = scores >= score_thresh
+        boxes = boxes[keep]
+        scores = scores[keep]
+        classes = classes[keep]
+
+        order = torch.argsort(scores, descending=True)
+        boxes = boxes[order]
+        scores = scores[order]
+        classes = classes[order]
+
+        boxes = boxes[:topk]
+        scores = scores[:topk]
+        classes = classes[:topk]
+
         bbox_preds = []
-        for i in range(b):
-            # 将 DINO 输出的 [cx, cy, w, h] 转为 [x1, y1, x2, y2]
-            candidate_boxes = boxes[i].detach().cpu()
-            candidate_boxes_xyxy = torch.zeros_like(candidate_boxes)
-            candidate_boxes_xyxy[:, 0] = candidate_boxes[:, 0] - candidate_boxes[:, 2] / 2  # x1
-            candidate_boxes_xyxy[:, 1] = candidate_boxes[:, 1] - candidate_boxes[:, 3] / 2  # y1
-            candidate_boxes_xyxy[:, 2] = candidate_boxes[:, 0] + candidate_boxes[:, 2] / 2  # x2
-            candidate_boxes_xyxy[:, 3] = candidate_boxes[:, 1] + candidate_boxes[:, 3] / 2  # y2
+        bbox_preds.append({
+            "bbox": boxes,                          # [1, 4]
+            "score": scores,                        # [1]
+            "class": classes,})
+        # for i in range(b):
+        #     # === Step 1. 转 xyxy ===
+        #     candidate_boxes = boxes[i].detach().cpu()   # [Q, 4]
+        #     candidate_boxes_xyxy = torch.zeros_like(candidate_boxes)
+        #     candidate_boxes_xyxy[:, 0] = candidate_boxes[:, 0] - candidate_boxes[:, 2] / 2  # x1
+        #     candidate_boxes_xyxy[:, 1] = candidate_boxes[:, 1] - candidate_boxes[:, 3] / 2  # y1
+        #     candidate_boxes_xyxy[:, 2] = candidate_boxes[:, 0] + candidate_boxes[:, 2] / 2  # x2
+        #     candidate_boxes_xyxy[:, 3] = candidate_boxes[:, 1] + candidate_boxes[:, 3] / 2  # y2
 
-            # 映射到 heatmap 分辨率
-            Hh, Wh = gaze_hm.shape[-2:]
-            candidate_boxes_xyxy[:, [0, 2]] *= Wh
-            candidate_boxes_xyxy[:, [1, 3]] *= Hh
+        #     # === Step 2. 得分和类别（去背景） ===
+        #     prob = logits[i].sigmoid()                  # [Q, num_classes]
+        #     prob_no_bg = prob[:, :-1]
+        #     scores, classes = prob_no_bg.max(dim=-1)    # [Q], [Q]
 
-            # 取 batch i 的 gaze heatmap（假设最后一个人）
-            gaze_hm_i = gaze_hm[i, -1].detach().cpu()
-            # gaze_hm_i = x['gaze_heatmap'][i].detach().cpu()
-            selected = select_gaze_target_bbox(gaze_hm_i, candidate_boxes_xyxy, topk=1)[0]
-            bbox_preds.append(selected["bbox"])
-
-        bbox_preds = torch.tensor(bbox_preds, dtype=torch.float32, device=gaze_hm.device)
-        Hh, Wh = gaze_hm.shape[-2:]
-        bbox_preds[:, [0, 2]] /= Wh  # 除以宽
-        bbox_preds[:, [1, 3]] /= Hh  # 除以高
-
-        # 限制范围防止越界
-        bbox_preds = bbox_preds.clamp(0.0, 1.0)
-        # #vis
-        # def _to_pil_from_imgtensor(img: torch.Tensor) -> Image.Image:
-        #     """
-        #     img: (3,H,W) tensor，按全局 IMG_MEAN/IMG_STD 归一化过
-        #     返回：原图尺寸的 PIL.Image
-        #     """
-        #     x = img.detach().cpu().float()
-        #     mean = torch.tensor(IMG_MEAN).view(-1,1,1)
-        #     std  = torch.tensor(IMG_STD).view(-1,1,1)
-        #     x = (x * std + mean).clamp(0,1)
-        #     x = (x * 255.0).round().to(torch.uint8)
-        #     return Image.fromarray(x.permute(1,2,0).numpy())
-
-        # def _overlay_hm_on_pil(base_pil: Image.Image, hm: torch.Tensor, alpha: float = 0.45) -> Image.Image:
-        #     """
-        #     hm: (Hh,Wh) or (1,Hh,Wh)，值域任意 -> 归一化后做红色伪彩叠加
-        #     """
-        #     if hm.ndim == 3:
-        #         hm = hm[0]
-        #     hmn = hm.detach().float().cpu()
-        #     hmn = hmn - hmn.min()
-        #     if hmn.max() > 0:
-        #         hmn = hmn / hmn.max()
-        #     hm_u8 = (hmn * 255).byte().numpy()
-        #     hm_pil = Image.fromarray(hm_u8, mode="L").resize(base_pil.size, Image.BILINEAR).convert("RGBA")
-        #     r = hm_pil.split()[0]
-        #     zeros = Image.new("L", base_pil.size, 0)
-        #     heat_rgba = Image.merge("RGBA", (r, zeros, zeros, r))  # A 通道用 r 强度
-        #     out = Image.alpha_composite(base_pil.convert("RGBA"), heat_rgba)
-        #     out = Image.blend(base_pil.convert("RGBA"), out, alpha=alpha)
-        #     return out.convert("RGB")
-        
-        # try:
-        #     # 1) 拿原图 PIL（按 IMG_MEAN/STD 反归一化）
-        #     pil = _to_pil_from_imgtensor(x["image"][i])
-
-        #     # 2) 叠加热图（用最后一个人头对应的 heatmap）
-        #     viz = _overlay_hm_on_pil(pil, gaze_hm_i, alpha=0.45)
-
-        #     draw = ImageDraw.Draw(viz)
-
-        #     # 3) 把 64×64 heatmap坐标的框，映射回原图尺寸
-        #     Wimg, Himg = viz.size
+        #     # === Step 3. 映射到 heatmap 分辨率 ===
         #     Hh, Wh = gaze_hm.shape[-2:]
-        #     sx, sy = Wimg / float(Wh), Himg / float(Hh)
+        #     candidate_boxes_xyxy[:, [0, 2]] *= Wh
+        #     candidate_boxes_xyxy[:, [1, 3]] *= Hh
 
-        #     def _scale_box(bx):
-        #         x1, y1, x2, y2 = float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])
-        #         return [sx * x1, sy * y1, sx * x2, sy * y2]
+        #     # === Step 4. 根据 gaze heatmap 选框 ===
+        #     gaze_hm_i = gaze_hm[i, -1].detach().cpu()
+        #     selected = select_gaze_target_bbox(gaze_hm_i, candidate_boxes_xyxy, topk=1, scores=scores)[0]
 
-        #     # 4) 先画所有候选框（灰色细框）
-        #     for bb in candidate_boxes_xyxy.tolist():
-        #         draw.rectangle(_scale_box(bb), outline=(200,200,200), width=1)
+        #     idx = selected["index"]
+        #     score = scores[idx].unsqueeze(0)           # Tensor [1]
+        #     cls = classes[idx].float().unsqueeze(0)    # Tensor [1]
 
-        #     # 5) 再画被选中的框（红色粗框，并写能量值）
-        #     sel = selected["bbox"]
-        #     sel_xyxy = _scale_box(sel)
-        #     draw.rectangle(sel_xyxy, outline=(255,0,0), width=3)
-        #     try:
-        #         draw.text((sel_xyxy[0]+3, sel_xyxy[1]+3), f"E={selected['mean_energy']:.3f}", fill=(255,0,0))
-        #     except Exception:
-        #         pass
+        #     # === Step 5. 归一化 bbox 到 [0,1] ===
+        #     bbox = torch.tensor(selected["bbox"], dtype=torch.float32)
+        #     bbox[[0, 2]] /= Wh
+        #     bbox[[1, 3]] /= Hh
+        #     bbox = bbox.clamp(0.0, 1.0)  # [4]
 
-        #     # 6) 文件名：优先用路径里 basename，否则用计数器
-        #     stem = None
-        #     if isinstance(x, dict) and "path" in x and isinstance(x["path"], list) and i < len(x["path"]):
-        #         stem = os.path.splitext(os.path.basename(x["path"][i]))[0]
-        #     if stem is None:
-        #         stem = f"b{self._dbg_counter:06d}_i{i}"
+        #     # === Step 6. 构建 tensor 属性字典 ===
+        #     bbox_preds.append({
+        #         "bbox": bbox.unsqueeze(0),                          # [1, 4]
+        #         "score": score,                        # [1]
+        #         "class": cls,                          # [1]
+        #         "image_idx": torch.tensor([i], dtype=torch.long)  # [1]
+        #     })
 
-        #     out_path = os.path.join("./viz_bbox_debug" , f"{stem}.jpg")
-        #     viz.save(out_path)
-        #     self._dbg_counter += 1
-        # except Exception as e:
-        #     # 不影响前向；必要时打印一次错误
-        #     if (self._dbg_counter % 20) == 0:
-        #         print(f"[viz_bbox_debug] fail: {e}")
-
+        # ✅ bbox_preds 是长度为 B 的列表，元素都是 tensor 字典
         return gaze_vec, gaze_hm, inout, self.dino_det_out, bbox_preds
+
 
 
 # ==================================================================================================================== #

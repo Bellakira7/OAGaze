@@ -9,7 +9,7 @@
 ## Create a timestamp-based folder for the experiment
 DATE=$(date +"%Y-%m-%d")
 TIME=$(date +"%H-%M-%S")
-EXPERIMENT_PATH="experiments/goosync_det/$DATE/$TIME"
+EXPERIMENT_PATH="experiments/gooreal_det/$DATE/$TIME"
 mkdir -p "$EXPERIMENT_PATH"
 
 ## Copy a code snapshot
