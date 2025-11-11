@@ -7,7 +7,7 @@ This is the official Github repository for the paper "OAGaze: Object-Aware Trans
 ### 1. Create the Conda environment
 First, we need to clone the repository 
 ```shell
-git clone https://github.com/idiap/sharingan.git
+git clone https://github.com/Bellakira7/OAGaze.git
 cd sharingan
 ```
 
