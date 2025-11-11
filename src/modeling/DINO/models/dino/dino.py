@@ -270,6 +270,14 @@ class DINO(nn.Module):
             assert targets is None
             input_query_bbox = input_query_label = attn_mask = dn_meta = None
 
+        import matplotlib.pyplot as plt
+
+        feat_map = srcs[0].sum(dim=1)
+        feat_map = feat_map.detach().cpu().numpy().squeeze()
+        feat_map = (feat_map - feat_map.min()) / (feat_map.max() - feat_map.min())
+
+        plt.imsave("feat_map_color.png", feat_map, cmap="jet")
+
         hs, reference, hs_enc, ref_enc, init_box_proposal, od_memory, od_pos, od_mask = self.transformer(srcs, masks, input_query_bbox, poss,input_query_label,attn_mask)
         B = od_memory.shape[0]
         spatial_shapes = torch.as_tensor(

@@ -39,12 +39,12 @@ data:
         root: </path/to>/ChildPlay
         root_heads: </path/to>/ChildPlay-head/images
         num_train_samples: 192220
-    # gooreal:
-    #     root: /home/kong/dataset/gooreal/data1/gcx002/Datasets/gooreal/gooreal
-    #     num_train_samples: 3609
     gooreal:
-        root: /home/kong/dataset/goosync/data1/gcx002/Datasets/goosynth/synth_to_gaze-dino/goosynth
-        num_train_samples: 172800 #3609
+        root: /home/kong/dataset/gooreal/data1/gcx002/Datasets/gooreal/gooreal
+        num_train_samples: 3609
+    # gooreal:
+    #     root: /home/kong/dataset/goosync/data1/gcx002/Datasets/goosynth/synth_to_gaze-dino/goosynth
+    #     num_train_samples: 172800 #3609
 
 # ------------------------------------------------------------------------------------------------------------------- #
 
@@ -52,7 +52,7 @@ model:
     sharingan:
         patch_size: 16
         token_dim: 768
-        image_size: ${data.image_size}
+        image_size: 224
         gaze_feature_dim: 512
         encoder_depth: 12
         encoder_num_heads: 12

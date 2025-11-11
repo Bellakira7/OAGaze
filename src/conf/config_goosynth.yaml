@@ -1,0 +1,275 @@
+# ==================================================================================================================== #
+#                                                EXPERIMENT CONFIGURATION                                              # 
+# ==================================================================================================================== #
+
+
+project:
+    name: sharingan # name of the wandb project
+    version: 1.0.0
+    description: Sharingan - Transformer architecture for multi-person gaze following.
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+experiment:
+    name: gf # name of the wandb job
+    group: null # name of the wandb group
+    task: train+test # combination of {train, val, test} separated by '+' sign
+    dataset: gooreal # gazefollow, videoattentiontarget, childplay, goosync
+    path: ${hydra:runtime.cwd} # to retrieve logs and checkpoints
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+data:
+    num_people: 2 # int or -1 to include all people
+    return_head_mask: False
+    image_size: 224
+    heatmap_size: 64
+    heatmap_sigma: 3 #6
+    stride: 1 # temporal stride for video datasets
+    gf:
+        root: /home/kong/dataset/gazefollow
+        root_annotations: /home/kong/ylq/sharingan/data
+        root_heads: /home/kong/ylq/sharingan/data/GazeFollow-head
+        num_train_samples: 108955
+    vat:
+        root: </path/to>/VideoAttentionTarget
+        root_heads: </path/to>/VideoAttentionTarget-head/images
+        num_train_samples: 125837
+    cp:
+        root: </path/to>/ChildPlay
+        root_heads: </path/to>/ChildPlay-head/images
+        num_train_samples: 192220
+    # gooreal:
+    #     root: /home/kong/dataset/gooreal/data1/gcx002/Datasets/gooreal/gooreal
+    #     num_train_samples: 3609
+    gooreal:
+        root: /home/kong/dataset/goosync/data1/gcx002/Datasets/goosynth/synth_to_gaze-dino/goosynth
+        num_train_samples: 172800 #3609
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+model:
+    sharingan:
+        patch_size: 16
+        token_dim: 768
+        image_size: 224
+        gaze_feature_dim: 512
+        encoder_depth: 12
+        encoder_num_heads: 12
+        encoder_num_global_tokens: 0
+        encoder_mlp_ratio: 4.0
+        encoder_use_qkv_bias: True
+        encoder_drop_rate: 0.0
+        encoder_attn_drop_rate: 0.0
+        encoder_drop_path_rate: 0.0
+        decoder_feature_dim: 128
+        decoder_hooks: [2, 5, 8, 11]
+        decoder_hidden_dims: [48, 96, 192, 384]
+        decoder_use_bn: True
+    pretraining:
+        gaze360: /home/kong/ylq/sharingan/weights/gaze360_resnet18.pt
+        multivit: /home/kong/ylq/sharingan/weights/multimae-b_98_rgb+-depth-semseg_1600e_multivit-afff3f8c.pth
+    weights: null # /!\ null (default), or path to a checkpoint (overrides pretraining weights)
+
+dino:
+    data_aug_scale_overlap: None
+    pretrained_path: /home/kong/ylq/sharingan/weights/checkpoint_best_regular.pth #/home/kong/ylq/sharingan/weights/checkpoint0033_4scale.pth
+    freeze: true
+    enable: true       
+    topk: 100               # 选取用于打分的Top-K候选框
+    score_thr: 0.3          # 候选过滤分数阈值（若不想过滤可设为0.0）
+
+    # ========= 模型与训练超参（原样写入） =========
+    num_classes: 25
+
+    lr: 0.0001
+    param_dict_type: "default"
+    lr_backbone: 1.0e-05
+    lr_backbone_names: ["backbone.0"]
+    lr_linear_proj_names: ["reference_points", "sampling_offsets"]
+    lr_linear_proj_mult: 0.1
+    ddetr_lr_param: false
+    weight_decay: 0.0001
+    lr_drop: 11
+    save_checkpoint_interval: 1
+    clip_max_norm: 0.1
+    onecyclelr: false
+    multi_step_lr: false
+    lr_drop_list: [33, 45]
+
+    modelname: "dino"
+    frozen_weights: null
+    backbone: "resnet50"
+    use_checkpoint: false
+
+    dilation: false
+    position_embedding: "sine"
+    pe_temperatureH: 20
+    pe_temperatureW: 20
+    return_interm_indices: [1, 2, 3]
+    backbone_freeze_keywords: null
+    enc_layers: 6
+    dec_layers: 6
+    unic_layers: 0
+    pre_norm: false
+    dim_feedforward: 2048
+    hidden_dim: 256
+    dropout: 0.0
+    nheads: 8
+    num_queries: 900
+    query_dim: 4
+    num_patterns: 0
+    pdetr3_bbox_embed_diff_each_layer: false
+    pdetr3_refHW: -1
+    random_refpoints_xy: false
+    fix_refpoints_hw: -1
+    dabdetr_yolo_like_anchor_update: false
+    dabdetr_deformable_encoder: false
+    dabdetr_deformable_decoder: false
+    use_deformable_box_attn: false
+    box_attn_type: "roi_align"
+    dec_layer_number: null
+    num_feature_levels: 4
+    enc_n_points: 4
+    dec_n_points: 4
+    decoder_layer_noise: false
+    dln_xy_noise: 0.2
+    dln_hw_noise: 0.2
+    add_channel_attention: false
+    add_pos_value: false
+    two_stage_type: "standard"
+    two_stage_pat_embed: 0
+    two_stage_add_query_num: 0
+    two_stage_bbox_embed_share: false
+    two_stage_class_embed_share: false
+    two_stage_learn_wh: false
+    two_stage_default_hw: 0.05
+    two_stage_keep_all_tokens: false
+    num_select: 300
+    transformer_activation: "relu"
+    batch_norm_type: "FrozenBatchNorm2d"
+    masks: false
+    aux_loss: true
+    set_cost_class: 2.0
+    set_cost_bbox: 5.0
+    set_cost_giou: 2.0
+    cls_loss_coef: 1.0
+    mask_loss_coef: 1.0
+    dice_loss_coef: 1.0
+    bbox_loss_coef: 5.0
+    giou_loss_coef: 2.0
+    enc_loss_coef: 1.0
+    interm_loss_coef: 1.0
+    no_interm_box_loss: false
+    focal_alpha: 0.25
+
+    decoder_sa_type: "sa"                 # ['sa','ca_label','ca_content']
+    matcher_type: "HungarianMatcher"      # or SimpleMinsumMatcher
+    decoder_module_seq: ["sa", "ca", "ffn"]
+    nms_iou_threshold: -1
+
+    dec_pred_bbox_embed_share: true
+    dec_pred_class_embed_share: true
+
+    # for dn
+    use_dn: true
+    dn_number: 100
+    dn_box_noise_scale: 0.4
+    dn_label_noise_ratio: 0.5
+    embed_init_tgt: true
+    dn_labelbook_size: 25
+
+    match_unstable_error: true
+
+    # for ema
+    use_ema: false
+    ema_decay: 0.9997
+    ema_epoch: 0
+
+    use_detached_boxes_dec_out: false
+# ------------------------------------------------------------------------------------------------------------------- #
+
+loss:
+    weight_heatmap: 1000
+    weight_angular: 3
+    weight_bce: 0
+    weight_gb: 10
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+optimizer:
+  lr:
+    base: 1.0e-4
+    dino_head: 1.0e-4       # DINO 解码器/transformer/head
+    dino_backbone: 1.0e-5   # DINO backbone（通常更小）
+    gaze_encoder: 1.0e-4
+    image_tokenizer: 1.0e-4
+    vit_encoder: 1.0e-4
+    gaze_decoder: 1.0e-4
+    inout_decoder: 1.0e-4
+  weight_decay: 1.0e-3
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+scheduler:
+    type: cosine_warmup # cosine_warmup (default), null (no scheduler)
+    warmup_epochs: 4
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+train: 
+    seed: 5
+    matmul_precision: highest # highest (default), high, medium
+    precision: 32 # 64 (double), 32 (full), 16 (16bit mixed), bf16-mixed (bfloat16 mixed). Defaults to 32.
+    epochs: 30
+    batch_size: 32
+    accumulate_grad_batches: 1 # 1 (default, no accumulation)
+    device: cuda
+    resume: False 
+    resume_from: null 
+    checkpointing:
+        monitor: "metric/val/dist" # "metric/val/dist" (default), "metric/val/ap", "loss/val"
+        mode: "min" # "min" (default), "max"
+    freeze:
+        gaze_encoder: False 
+        image_tokenizer: False
+        vit_encoder: False
+        gaze_decoder: False
+        inout_decoder: False
+    swa:
+        use: True
+        lr: 3e-5
+        epoch_start: 11
+        annealing_epochs: 8
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+val: 
+    checkpoint: null
+    batch_size: 1
+    device: ${train.device}
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+test:
+    checkpoint: null
+    batch_size: 1
+    device: ${train.device}
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+wandb:
+    log: False
+    watch: null # /!\ null, gradients, parameters, all
+    watch_freq: 500
+
+# ------------------------------------------------------------------------------------------------------------------- #
+
+hydra: 
+    run: 
+        dir: ./
+    job: 
+        chdir: True
+
+
+

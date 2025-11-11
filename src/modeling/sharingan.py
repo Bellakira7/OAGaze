@@ -129,7 +129,7 @@ def viz_batch(
 
         # === 4) 画预测框 ===
         bb = bbox_pred[i]['bbox'].detach().cpu()
-        box = select_gaze_target_bbox(hm, bb, topk=1, bbox_format='cxcywh', normalized=True)
+        box = select_gaze_target_bbox(hm, bb, topk=1, bbox_format='cxcywh', normalized=True, scores=bbox_pred[i]['score'])
         # 若包含 score/class 等额外维度，取前四维
         # cx, cy, w, h → xyxy
         x1 = box[0]['bbox'][0]
@@ -137,7 +137,7 @@ def viz_batch(
         y1 = box[0]['bbox'][1]
         y2 = box[0]['bbox'][3]
         # 注意：按你的原逻辑保留了下面这行的再次放缩（不改动原有逻辑）
-        draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 0, 255), width=3)
+        draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 0, 255), width=6)
         # draw.text((x1 + 3, y1 + 3), "pred", fill=(255, 0, 0, 255))
 
         # === 5) 画 GT 框 ===
@@ -189,7 +189,7 @@ def viz_batch(
             draw_gt = ImageDraw.Draw(overlay_gt)
             # draw_gt.rectangle([x1, y1, x2, y2], outline=(255, 0, 0, 255), width=3)
             # draw_gt.text((x1 + 3, y1 + 3), "pred", fill=(255, 0, 0, 255))
-            draw_gt.rectangle([gx1, gy1, gx2, gy2], outline=(0, 255, 0, 255), width=3)
+            draw_gt.rectangle([gx1, gy1, gx2, gy2], outline=(0, 255, 0, 255), width=6)
             # draw_gt.text((gx1 + 3, gy1 + 3), "gt", fill=(0, 255, 0, 255))
 
             overlay_gt.convert("RGB").save(os.path.join(out_dir, f"{name}_gt_overlay.jpg"))
@@ -1602,6 +1602,11 @@ class Sharingan(nn.Module):
 
     def forward(self, x, od_memory=None, od_pos=None, od_mask=None, od_xy=None):
         # Expected x = {"image": image, "heads": heads, "head_bboxes": head_bboxes}
+        p = next(self.parameters())
+        d, dev = p.dtype, p.device
+        x["image"] = x["image"].to(device=dev, dtype=d)
+        x["heads"] = x["heads"].to(device=dev, dtype=d)
+        x["head_bboxes"] = x["head_bboxes"].to(device=dev, dtype=d)
         b, c, h, w = x["image"].shape
         _, n, _, _, _ = x["heads"].shape  # n = total nb of people
 
